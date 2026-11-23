@@ -36,11 +36,14 @@ def test_summarize_statuses():
     assert row["status"] == "error" and row["error_code"] == "NO_STRUCTURE"
 
 
-async def test_batch_writes_one_file_per_workout_and_targets_each_athlete(tmp_path):
+async def test_batch_writes_one_file_per_workout_and_targets_each_athlete(tmp_path, monkeypatch):
+    monkeypatch.setattr(vb, "BACKOFF_S", (0.0, 0.0))
     seen: dict[str, str | None] = {}
+    tries: dict[str, int] = {}
 
     async def fake(workout_id, align="auto", **k):
         seen[workout_id] = athlete_override.get()
+        tries[workout_id] = tries.get(workout_id, 0) + 1
         await asyncio.sleep(0)
         if workout_id == "2":
             return {"isError": True, "error_code": "NO_STRUCTURE", "message": "no structure"}
@@ -58,7 +61,9 @@ async def test_batch_writes_one_file_per_workout_and_targets_each_athlete(tmp_pa
     assert athlete_override.get() is None                                 # and nothing leaked out
     assert r["counts"] == {"ok": 1, "unaligned": 1, "error": 2, "cached": 0}
     assert r["retry"] == ["3"] and r["remaining"] == [] and r["complete"] is False
-    assert sorted(x["workout_id"] for x in r["rows"]) == ["2", "3", "4"]  # only the ones needing a look
+    assert sorted(x["workout_id"] for x in r["rows"]) == ["2", "4"]       # only the ones a person must look at
+    assert r["transient"] == {"Analysis API error: 429": 1}               # the 429 is just counted
+    assert tries["3"] == 3                                                # one try + two waits-and-retries
     files = sorted(p.name for p in (tmp_path / "v").iterdir())
     assert files == ["1.json", "2.json", "4.json"]                        # the 429 left no file behind
     assert json.loads((tmp_path / "v" / "2.json").read_text())["error_code"] == "NO_STRUCTURE"
@@ -143,3 +148,29 @@ async def test_items_file_takes_a_threshold_audit_plan(tmp_path):
     assert seen == {"7": "123", "8": "456"} and r["complete"] is True
     r = await vb.lo_verify_intervals_batch(None, str(tmp_path / "v"), items_file=str(tmp_path / "missing.json"))
     assert r["error_code"] == "INVALID_ARGS"
+
+
+async def test_a_429_waits_and_retries_and_halts_when_the_budget_cannot_cover_the_wait(tmp_path, monkeypatch):
+    monkeypatch.setattr(vb, "BACKOFF_S", (0.0, 0.0))
+    calls: list[str] = []
+
+    async def once_limited(workout_id, align="auto", **k):
+        calls.append(workout_id)
+        if calls.count(workout_id) == 1 and workout_id == "1":
+            return {"isError": True, "error_code": "API_ERROR", "message": "Analysis API error: 429"}
+        return OK
+
+    items = [{"workout_id": "1", "athlete": "5"}, {"workout_id": "2", "athlete": "5"}]
+    with patch.object(lo_verify, "lo_verify_intervals", side_effect=once_limited):
+        r = await vb.lo_verify_intervals_batch(items, str(tmp_path / "a"))
+    assert calls == ["1", "1", "2"] and r["complete"] is True and r["transient"] is None
+
+    # a wait longer than what is left of the budget: stop, and leave the rest for the next call
+    monkeypatch.setattr(vb, "BACKOFF_S", (30.0,))
+
+    async def limited(workout_id, align="auto", **k):
+        return {"isError": True, "error_code": "API_ERROR", "message": "Analysis API error: 429"}
+
+    with patch.object(lo_verify, "lo_verify_intervals", side_effect=limited):
+        r = await vb.lo_verify_intervals_batch(items, str(tmp_path / "b"), time_budget_s=1)
+    assert r["retry"] == ["1"] and r["remaining"] == ["2"] and r["rows"] == []
