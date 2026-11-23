@@ -57,6 +57,7 @@ class TestListTools:
             "lo_get_week_for_validate",
             "lo_update_strength_verified",
             "lo_verify_intervals",
+            "lo_verify_intervals_batch",  # FORK 2026-11-22
             "lo_diff_week",
             "lo_render_body",
             "lo_delete_workouts_batch",

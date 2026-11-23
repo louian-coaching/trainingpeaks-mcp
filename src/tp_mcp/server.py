@@ -1708,6 +1708,7 @@ from tp_mcp.tools.lo_sync import register_lo_sync  # noqa: E402
 from tp_mcp.tools.lo_threshold import register_lo_threshold  # noqa: E402
 from tp_mcp.tools.lo_tools import normalize_aliases, peek_payload_athlete, register_lo_tools  # noqa: E402
 from tp_mcp.tools.lo_verify import register_lo_verify  # noqa: E402
+from tp_mcp.tools.lo_verify_batch import register_lo_verify_batch  # noqa: E402
 from tp_mcp.tools.lo_version import register_lo_version, stale_notice  # noqa: E402
 from tp_mcp.tools.lo_weather import register_lo_weather  # noqa: E402
 from tp_mcp.tools.lo_forecast import register_lo_forecast  # noqa: E402
@@ -1760,11 +1761,13 @@ register_lo_race(TOOLS, _LO_HANDLERS)  # FORK 2026-11-02: 鐵人複盤 PROC-41g
 register_lo_plans(TOOLS, _LO_HANDLERS)  # FORK 2026-11-12: 訓練計劃建立／寫課／改課
 register_lo_plan_strength(TOOLS, _LO_HANDLERS)  # FORK 2026-11-18: 計劃裡的 Strength Builder 課
 register_lo_baseline(TOOLS, _LO_HANDLERS)  # FORK 2026-11-17: 建課前置——教練改後的量級與課型常態
+register_lo_verify_batch(TOOLS, _LO_HANDLERS)  # FORK 2026-11-22: 批次逐段驗收（閾值疑低估掃描）
 _ATHLETE_EXEMPT_TOOLS |= set(LO_STH_TOOLS) | set(LO_STH_EXT_TOOLS) | set(LO_STH_MORE_TOOLS)  # STH 用 tri_user_id，不吃 TP athlete
 _ATHLETE_EXEMPT_TOOLS.add("lo_weekly_check")  # takes its own `athletes` list
 _ATHLETE_EXEMPT_TOOLS.add("lo_version")  # local, not athlete-scoped
 _ATHLETE_EXEMPT_TOOLS.add("lo_capability_scan")  # takes its own `athletes` list
 _ATHLETE_EXEMPT_TOOLS.add("lo_settings_audit")  # FORK 2026-11-16: takes its own `athletes` list
+_ATHLETE_EXEMPT_TOOLS.add("lo_verify_intervals_batch")  # FORK 2026-11-22: every item carries its own athlete
 # FORK 2026-11-12: training plans belong to the coach, not to a targeted athlete.
 _ATHLETE_EXEMPT_TOOLS |= {
     "tp_list_training_plans", "tp_get_training_plan", "tp_get_training_plan_workouts",
@@ -1876,7 +1879,7 @@ _READ_ONLY_PREFIXES = ("tp_get_", "tp_list_", "tp_download_", "tp_search_", "tp_
 _READ_ONLY_EXTRA = {  # FORK: lo_ read tools
     "tp_auth_status", "lo_get_week_for_validate", "lo_diff_week", "lo_weekly_check", "lo_load_baseline",
     "lo_version", "lo_capability_scan", "lo_weather_history", "lo_weather_forecast",
-    "lo_plan_get_workouts", "lo_plan_get_strength_workouts",
+    "lo_plan_get_workouts", "lo_plan_get_strength_workouts", "lo_verify_intervals_batch",
 }
 
 # Irrecoverable data removal. Everything else that writes is recoverable by a

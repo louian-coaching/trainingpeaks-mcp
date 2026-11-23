@@ -167,3 +167,50 @@ async def test_scan_progress_layer_logs_weather_swim_baseline(tmp_path, monkeypa
         r2 = await cap.lo_capability_scan(["Mark"], end="2026-10-20")
     assert r2["athletes"][0]["bike"]["latest"]["workout_id"] == "22"     # hot id still excluded from ledger
     assert len((tmp_path / "learn" / "capability_log.jsonl").read_text().splitlines()) == 5
+
+
+@pytest.mark.asyncio
+async def test_failed_summary_is_not_logged_and_empty_rows_are_fetched_again(tmp_path, monkeypatch):
+    """FORK 2026-11-22: a 429 on the analysis summary used to be written to the ledger as an
+    empty row, and a logged session is never fetched again."""
+    monkeypatch.setenv("TP_LO_LEARNING_DIR", str(tmp_path / "learn"))
+    (tmp_path / "learn").mkdir()
+    ledger = tmp_path / "learn" / "capability_log.jsonl"
+    # an empty row left behind by an earlier failed fetch of workout 22
+    ledger.write_text(json.dumps({
+        "athlete_id": "5", "workout_id": "22", "date": "2026-10-11", "sport": "Bike", "kind": "steady",
+        "title": "長距離騎乘", "duration_min": None, "decoupling_pct": None, "ef": None, "weather": None,
+        "seg": None}) + "\n")
+    assert lp.is_empty_steady(json.loads(ledger.read_text()))
+    assert not lp.is_empty_steady({"kind": "steady", "duration_min": 120.0, "ef": None, "decoupling_pct": None})
+    assert not lp.is_empty_steady({"kind": "swim", "duration_min": None})
+    listed = {"workouts": [
+        {"id": 21, "date": "2026-10-18T00:00:00", "sport": "Bike", "title": "長距離騎乘", "duration_actual": 2.5},
+        {"id": 22, "date": "2026-10-11T00:00:00", "sport": "Bike", "title": "長距離騎乘", "duration_actual": 2.5},
+    ]}
+
+    async def fake_totals(wid):
+        if str(wid) == "21":
+            return {"isError": True, "message": "Analysis API error: 429"}
+        return {"Elapsed time": 9100, "Moving time": 9000, "Pw:Hr": 4.0, "EF": 1.30}
+
+    async def fake_analyze(wid, *a, **k):
+        return {"data_file": None}
+
+    async def fake_weather(wid, an, athlete=None, **k):
+        return {"outdoor": False}
+
+    st = {"settings": {"powerZones": [{"workoutTypeId": 2, "threshold": 250}]}}
+    with patch.object(lo_review, "athlete_identity", AsyncMock(return_value={"athlete_name": "Mark", "athlete_id": 5})), \
+         patch.object(workouts, "tp_get_workouts", AsyncMock(return_value=listed)), \
+         patch.object(settings, "tp_get_athlete_settings", AsyncMock(return_value=st)), \
+         patch.object(cap, "summary_totals", side_effect=fake_totals), \
+         patch.object(analyze, "tp_analyze_workout", side_effect=fake_analyze), \
+         patch.object(lo_weather, "weather_brief", side_effect=fake_weather), \
+         patch.object(peaks, "tp_get_peaks", AsyncMock(return_value={"records": []})):
+        r = await cap.lo_capability_scan(["Mark"], end="2026-10-20")
+    rows = [json.loads(x) for x in ledger.read_text().splitlines()]
+    assert [x["workout_id"] for x in rows] == ["22", "22"]       # 21 (429) was not logged at all
+    assert rows[-1]["duration_min"] == 150.0 and rows[-1]["ef"] == 1.30   # 22 was fetched again
+    assert r["athletes"][0]["progress"]["not_logged"] == 1
+    assert {x["workout_id"]: x for x in lp.read_ledger("5")}["22"]["duration_min"] == 150.0   # later row wins

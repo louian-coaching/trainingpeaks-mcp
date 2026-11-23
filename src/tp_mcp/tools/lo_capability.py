@@ -386,7 +386,8 @@ async def _progress_layer(requested: str, ident: dict[str, Any], ws: list[dict[s
     hist = lp.read_ledger(aid) if ledger else []
     by_id = {str(r.get("workout_id")): r for r in hist}
     new: list[dict[str, Any]] = []
-    out: dict[str, Any] = {"_hot_ids": set(), "_segs": {}, "weather": [], "baselines": [], "swims": []}
+    out: dict[str, Any] = {"_hot_ids": set(), "_segs": {}, "weather": [], "baselines": [], "swims": [],
+                           "not_logged": []}
     base_rec = {"athlete_id": aid, "athlete": str(ident.get("athlete_name") or requested)}
 
     async def analyse(wid: str) -> dict[str, Any] | None:
@@ -403,10 +404,19 @@ async def _progress_layer(requested: str, ident: dict[str, Any], ws: list[dict[s
             wid = str(w.get("id"))
             row = await metrics(w)
             old = by_id.get(wid)
+            if old is not None and lp.is_empty_steady(old):
+                old = None      # FORK 2026-11-22: a row written when the summary fetch failed = never analysed
             wx = (old or {}).get("weather")
             seg = (old or {}).get("seg")
             in_win = str(w.get("date"))[:10] >= window_start
             if old is None and in_win:
+                if row.get("summary_error") or row.get("duration_min") is None:
+                    # FORK 2026-11-22: no summary (429, not uploaded yet) → do not log it. A logged
+                    # session is never fetched again, so an empty row would hide it for good.
+                    out["not_logged"].append({"workout_id": wid, "date": row.get("date"), "sport": sport,
+                                              "title": row.get("title"),
+                                              "reason": row.get("summary_error") or "no analysis summary yet"})
+                    continue
                 an = await analyse(wid) if (weather == "auto" or segments) else None
                 if segments and an:
                     seg = segment(an, sport)
@@ -734,6 +744,7 @@ def _compact(row: dict[str, Any]) -> dict[str, Any]:
     if pr:
         out["progress"] = {k: v for k, v in {
             "logged": pr.get("logged"),
+            "not_logged": len(pr.get("not_logged") or []) or None,
             "baselines": [{k2: b.get(k2) for k2 in ("sport", "date", "title", "metrics", "compare")}
                           for b in pr.get("baselines") or []] or None,
             "swims": [{k2: x.get(k2) for k2 in ("date", "title", "swim", "compare")}

@@ -68,12 +68,22 @@ def logged_ids(rows: list[dict[str, Any]]) -> set[str]:
     return {str(r.get("workout_id")) for r in rows}
 
 
+def is_empty_steady(rec: dict[str, Any]) -> bool:
+    """A steady-session row with no duration, EF or decoupling: it was written while the analysis
+    summary could not be fetched (429 …). Treated as never analysed, so the session is fetched
+    again and the new row (later in the file) wins on read. FORK 2026-11-22."""
+    return (rec.get("kind") == "steady" and rec.get("duration_min") is None
+            and rec.get("ef") is None and rec.get("decoupling_pct") is None)
+
+
 def append_ledger(records: list[dict[str, Any]], path: Path | None = None) -> str | None:
     p = path or ledger_path()
     if p is None or not records:
         return None if p is None else str(p)
     p.parent.mkdir(parents=True, exist_ok=True)
-    seen = {(str(r.get("athlete_id")), str(r.get("workout_id"))) for r in read_ledger(path=p)}
+    # FORK 2026-11-22: an empty row (failed fetch) never blocks the real row for the same workout
+    seen = {(str(r.get("athlete_id")), str(r.get("workout_id")))
+            for r in read_ledger(path=p) if not is_empty_steady(r)}
     with p.open("a", encoding="utf-8") as fh:
         for r in records:
             k = (str(r.get("athlete_id")), str(r.get("workout_id")))
