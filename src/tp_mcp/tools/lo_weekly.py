@@ -74,7 +74,7 @@ _TRI = {"Swim", "Bike", "Run"}
 _TRAIN = _TRI | {"Strength"}
 # 週型（2026/11/17 週檢優化）：呼叫端從速查卡判好傳進來，燈號才認得分期。
 WEEK_TYPES = {"normal": "", "off_season": "休賽", "post_race": "賽後", "race_week": "賽週",
-              "data_gap": "缺資料"}
+              "data_gap": "缺資料", "deload": "減量"}
 
 
 def _est_min(value: Any, unit: str | None) -> float:
@@ -101,6 +101,74 @@ def _day_gap(a: str, b: str) -> int:
 
 def _tag(m: dict[str, Any]) -> str:
     return f"{str(m.get('date') or '')[5:10]} {m.get('sport')} {m.get('title') or ''}".strip()
+
+
+def _is_test(title: Any) -> bool:
+    """Ramp / CSS / 5 公里測驗… — a session whose result has to be read, not just done."""
+    t = str(title or "").lower()
+    return "測驗" in t or "测验" in t or "ramp" in t
+
+
+def _last_sessions(rows: list[dict[str, Any]], today: str) -> dict[str, str]:
+    """Latest completed day per tri sport, up to ``today``."""
+    last: dict[str, str] = {}
+    for w in rows:
+        if w.get("type") != "completed" or w.get("sport") not in _TRI:
+            continue
+        d = str(w.get("date") or "")[:10]
+        if d and d <= today and d > last.get(str(w["sport"]), ""):
+            last[str(w["sport"])] = d
+    return last
+
+
+def light_diff(snap: dict[str, Any], now_rows: list[dict[str, Any]], start: str, end: str) -> dict[str, Any]:
+    """Target week now vs the last planned read-back, from the LIST call only (no
+    structure, nothing written, the snapshot is not refreshed).
+
+    2026/11/28 週檢: seven athletes' target-week TSS disagreed with their cards and it
+    took five ``lo_diff_week`` calls to learn that one session had been edited. This is
+    the cheap "has the coach touched this week since we last read it" column; the full
+    diff (structure, body lines, edit log) is still ``lo_diff_week``."""
+    def day(v: Any) -> str:
+        return str(v or "")[:10]
+
+    before = dict(snap.get("workouts") or {})
+    for i, r in (snap.get("pending_before") or {}).items():       # TECH-56: absorbed edits
+        before[i] = {k: v for k, v in r.items() if k != "_absorbed_at"}
+    before = {i: w for i, w in before.items() if start <= day(w.get("date")) <= end}
+    if not before:
+        return {"baseline": None}
+    now = {str(w.get("id")): w for w in now_rows if w.get("id") is not None}
+    added, deleted, changed = [], [], []
+    for wid, w in now.items():
+        old = before.get(wid)
+        if old is None:
+            if w.get("type") != "completed" and (w.get("tss_planned") or w.get("duration_planned")):
+                added.append(_tag(w))
+            continue
+        ch: list[str] = []
+        if day(old.get("date")) != day(w.get("date")):
+            ch.append(f"日期 {day(old.get('date'))[5:]}→{day(w.get('date'))[5:]}")
+        if str(old.get("title") or "") != str(w.get("title") or ""):
+            ch.append("標題")
+        for key, label, tol in (("tss_planned", "TSS", 0.6), ("duration_planned", "時長h", 0.02)):
+            a, b = old.get(key), w.get(key)
+            if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+                if abs(a - b) > tol:
+                    ch.append(f"{label} {a:g}→{b:g}")
+            elif (a is None) != (b is None) and w.get("type") != "completed":
+                ch.append(f"{label} {a}→{b}")
+        da, db = old.get("description"), w.get("description")
+        if isinstance(da, str) and isinstance(db, str) and w.get("type") != "completed":
+            if da.replace("\r\n", "\n").strip() != db.replace("\r\n", "\n").strip():
+                ch.append("課表文字")
+        if ch:
+            changed.append(f"{_tag(w)}：" + "、".join(ch))
+    for wid, w in before.items():
+        if wid not in now:
+            deleted.append(_tag(w))
+    return {"baseline": snap.get("updated"), "added": added, "deleted": deleted, "changed": changed,
+            "n": len(added) + len(deleted) + len(changed)}
 
 
 def _match_unplanned(
@@ -175,8 +243,20 @@ def assess(
     ramp_warn_pct: float = 15.0,
     tsb_warn: float = -20.0,
     week_type: str = "normal",
+    baseline: dict[str, Any] | None = None,
+    ack: str | None = None,
+    last: dict[str, str] | None = None,
+    history_days: int = 0,
+    target_diff: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Pure: turn the four reads into one compact row with flags + level.
+
+    2026/11/28: ``week_type="deload"`` (the review week was a 減量週) compares the target
+    week with ``baseline`` — the week before it — because "+43% after a deload" is the
+    plan, not a signal. ``ack`` = something the coach already ruled on this week: a red /
+    yellow row becomes ``ack`` (the raw lamp stays in ``level_raw``). ``last`` = latest
+    completed day per sport, for "N days since the last swim" and "test with no session
+    in that sport for a week". ``target_diff`` = ``light_diff`` of the target week.
 
     ``flags`` drive the level; ``notes`` are information only. ``week_type`` keeps the
     lamp honest about periodisation: off_season = optional sessions (skipping them is
@@ -226,6 +306,27 @@ def assess(
             "target_sessions": _session_counts(target)[1],
         },
     }
+    today = str(review.get("today") or "")
+    ramp = change
+    if wt == "deload":
+        base_tri = (baseline.get("totals") or {}).get("tss_planned_tri", 0.0) if baseline else 0.0
+        ramp = _pct(tgt_tri, base_tri) if base_tri else None
+        if base_tri:
+            row["load"]["baseline_planned_tri"] = base_tri
+            row["load"]["baseline_change_pct"] = ramp
+    tests = [{"id": w.get("id"), "date": str(w.get("date") or "")[:10], "sport": w.get("sport"),
+              "title": w.get("title")}
+             for w in review.get("workouts") or [] if w.get("type") == "completed" and _is_test(w.get("title"))]
+    if tests:
+        row["review"]["tests_done"] = tests
+    # Key sessions that had not happened yet when the data was read: today's, and the
+    # rest of the review week (a Saturday check does not see Sunday's long run).
+    upcoming = [w for w in prev.get("workouts") or []
+                if w.get("type") != "completed" and w.get("sport") in _TRI and w.get("planned")
+                and str(w.get("date") or "")[:10] > today and _is_key(w)]
+    recheck = [_tag(m) for m in review.get("pending_today", []) if _is_key(m)] + [_tag(w) for w in upcoming]
+    if recheck:
+        row["recheck"] = recheck
     flags: list[str] = []
     notes: list[str] = []
     red = False
@@ -256,18 +357,26 @@ def assess(
         # Red = the skill's own thresholds: tri volume under 70%, or two key sessions
         # (not easy runs / strength) missed. A missed easy run is yellow, not red.
         if n_missed:
-            flags.append(f"漏課{n_missed}堂")
-            if key_missed:
-                notes.append(f"其中關鍵課{len(key_missed)}堂")
+            # 2026/11/28: ONE skipped easy run / strength session in a week that was otherwise
+            # done (volume ≥85%) is information, not a lamp — the skill's 🟡 starts at a key
+            # session missed or volume under 85%. Two or more misses still light up.
+            if key_missed or n_missed >= 2 or (vol is not None and vol < 85):
+                flags.append(f"漏課{n_missed}堂")
+                if key_missed:
+                    notes.append(f"其中關鍵課{len(key_missed)}堂")
+            else:
+                notes.append(f"輕鬆／肌力課漏{n_missed}堂")
         # Race / post-race weeks are light by design and the race is not a planned
         # session, so the 70% line only applies to a normal week.
-        red = red or len(key_missed) >= 2 or (wt == "normal" and vol is not None and vol < 70)
+        red = red or len(key_missed) >= 2 or (wt in ("normal", "deload") and vol is not None and vol < 70)
         if key_incomplete:
             flags.append(f"未完成{len(key_incomplete)}堂")
         if len(incomplete) > len(key_incomplete):
             notes.append(f"輕鬆／肌力課未滿{len(incomplete) - len(key_incomplete)}堂")
-    if added:
+    if len(added) >= 2:                     # the skill's 🟡 line is two or more added sessions
         flags.append(f"自加{len(added)}堂")
+    elif added:
+        notes.append("自加1堂")
     if dups:
         flags.append(f"疑似重複檔{len(dups)}筆")
     if matched:
@@ -276,20 +385,61 @@ def assess(
         notes.append(f"短活動{short}筆")
     if other:
         notes.append(f"其他活動{len(other)}筆")
-    if change is not None and abs(change) > ramp_warn_pct:
+    if ramp is not None and abs(ramp) > ramp_warn_pct:
         # A bigger week is a signal only when the last one was not absorbed (volume
         # under 85%) or the athlete is already tired; a smaller week never is.
         strained = (vol is not None and vol < 85) or tired
-        if wt == "normal" and change > 0 and strained:
-            flags.append(f"下週tri {change:+.0f}%")
-            red = red or change > 2 * ramp_warn_pct
+        label = f"下週tri {ramp:+.0f}%" + ("（對上上週）" if wt == "deload" else "")
+        if wt in ("normal", "deload") and ramp > 0 and strained:
+            flags.append(label)
+            red = red or ramp > 2 * ramp_warn_pct
         else:
-            notes.append(f"下週tri {change:+.0f}%")
+            notes.append(label)
+    elif wt == "deload" and ramp is None and change is not None and abs(change) > ramp_warn_pct:
+        notes.append(f"下週tri {change:+.0f}%（上週減量、無上上週可比）")
     if not tgt_tri:
         flags.append("下週未排課")
+    if tests:
+        notes.append(f"測驗待判讀{len(tests)}堂")
+    if review.get("merged_fragments"):
+        notes.append(f"拆檔併回{len(review['merged_fragments'])}筆")
+    if last is not None:
+        row["last_session"] = {s: last.get(s) for s in ("Swim", "Bike", "Run")}
+        tgt_rows = target.get("workouts") or []
+        if any(w.get("sport") == "Swim" and w.get("planned") for w in tgt_rows):
+            d = last.get("Swim")
+            if d is None and history_days:
+                notes.append(f"游泳超過{history_days}天未下水")
+            elif d is not None and _day_gap(d, today) >= 8:
+                notes.append(f"游泳{_day_gap(d, today)}天未下水")
+        for w in tgt_rows:
+            if w.get("type") == "completed" or w.get("sport") not in _TRI or not _is_test(w.get("title")):
+                continue
+            day = str(w.get("date") or "")[:10]
+            sport = w.get("sport")
+            # A session in that sport already planned before the test (this week or next) covers it.
+            if any(x is not w and x.get("sport") == sport and x.get("planned")
+                   and today < str(x.get("date") or "")[:10] < day for x in list(tgt_rows) + list(upcoming)):
+                continue
+            d = last.get(str(sport))
+            if d is None:
+                if history_days:
+                    flags.append(f"測驗前超過{history_days}天未練：{_tag(w)}")
+            elif _day_gap(d, day) >= 7:
+                flags.append(f"測驗前{_day_gap(d, day)}天未練：{_tag(w)}（上次 {d[5:]}）")
+    if target_diff is not None:
+        row["target_diff"] = target_diff
+        if target_diff.get("n"):
+            notes.append(f"目標週教練改{target_diff['n']}堂")
     row["flags"] = flags
     row["notes"] = notes
-    row["level"] = "red" if red else ("yellow" if flags else "green")
+    level = "red" if red else ("yellow" if flags else "green")
+    if ack:
+        row["ack"] = str(ack)
+        if level in ("red", "yellow"):
+            row["level_raw"] = level
+            level = "ack"
+    row["level"] = level
     return row
 
 
@@ -297,6 +447,7 @@ async def _one(
     requested: str, *, review_start: str, review_end: str, prev_start: str, prev_end: str,
     target_start: str, target_end: str, today: str, incomplete_below: float,
     ramp_warn_pct: float, tsb_warn: float, save_dir: Path | None, week_type: str = "normal",
+    ack: str | None = None, history_days: int = 0, want_diff: bool = False,
 ) -> dict[str, Any]:
     from tp_mcp.tools.fitness import tp_get_fitness
     from tp_mcp.tools.lo_review import athlete_identity, summarize_workouts
@@ -308,19 +459,47 @@ async def _one(
         if not ident.get("athlete_name") and not ident.get("athlete_id"):
             return {"athlete": requested, "level": "error", "flags": ["身分解析失敗（名字打錯或重名？）"]}
 
-        async def summary(start: str, end: str) -> dict[str, Any]:
-            res = await tp_get_workouts(start_date=start, end_date=end, workout_filter="all")
+        async def fetch(start: str, end: str, flt: str = "all") -> list[dict[str, Any]]:
+            res = await tp_get_workouts(start_date=start, end_date=end, workout_filter=flt)
             if res.get("isError"):
                 raise RuntimeError(f"{start}~{end}: {res.get('error_code')} {res.get('message')}")
-            return summarize_workouts(res.get("workouts") or [], incomplete_below=incomplete_below,
+            return res.get("workouts") or []
+
+        async def summary(start: str, end: str) -> dict[str, Any]:
+            return summarize_workouts(await fetch(start, end), incomplete_below=incomplete_below,
                                       today=today)
 
         review = await summary(review_start, review_end)
         same_window = (prev_start, prev_end) == (review_start, review_end)
         prev = review if same_window else await summary(prev_start, prev_end)
-        target = await summary(target_start, target_end)
+        raw_target = await fetch(target_start, target_end)
+        target = summarize_workouts(raw_target, incomplete_below=incomplete_below, today=today)
         fit = await tp_get_fitness(start_date=_shift(today, -7), end_date=today)
         fitness = None if (not isinstance(fit, dict) or fit.get("isError")) else fit
+        # 2026/11/28 extras — each is optional and never sinks the row.
+        baseline = last = tdiff = None
+        extra_errors: list[str] = []
+        if week_type == "deload":
+            try:
+                baseline = await summary(_shift(prev_start, -7), _shift(prev_end, -7))
+            except Exception as e:  # noqa: BLE001
+                extra_errors.append(f"上上週讀取失敗：{e}")
+        if history_days > 0:
+            try:
+                hist = await fetch(_shift(review_start, -history_days), _shift(review_start, -1), "completed")
+                last = _last_sessions(list(hist) + list(review.get("workouts") or []), today)
+            except Exception as e:  # noqa: BLE001
+                extra_errors.append(f"歷史讀取失敗：{e}")
+        if want_diff:
+            try:
+                from tp_mcp.tools.lo_sync import load_snapshot
+
+                snap = load_snapshot()
+                if not snap.get("workouts") and ident.get("athlete_id"):
+                    snap = load_snapshot(str(ident["athlete_id"]))
+                tdiff = light_diff(snap, raw_target, target_start, target_end)
+            except Exception as e:  # noqa: BLE001
+                extra_errors.append(f"目標週比對失敗：{e}")
     except Exception as e:  # one athlete failing never sinks the batch
         logger.exception("weekly check failed for %s", requested)
         return {"athlete": requested, "level": "error", "flags": [f"讀取失敗：{e}"]}
@@ -332,7 +511,10 @@ async def _one(
     try:
         row = {"athlete": requested, **ident,
                **assess(review, prev, target, fitness, ramp_warn_pct=ramp_warn_pct, tsb_warn=tsb_warn,
-                        week_type=week_type)}
+                        week_type=week_type, baseline=baseline, ack=ack, last=last,
+                        history_days=history_days, target_diff=tdiff)}
+        if extra_errors:
+            row["notes"] = list(row.get("notes") or []) + extra_errors
         if not _name_matches(requested, ident.get("athlete_name")):
             row["flags"].insert(0, f"身分待確認：解析到 {ident.get('athlete_name')}")
             row["level"] = "red"
@@ -344,7 +526,7 @@ async def _one(
                                                  "prev_full_week": [prev_start, prev_end],
                                                  "target": [target_start, target_end]},
                                      "review": review, "prev_full_week": prev, "target": target,
-                                     "fitness": fitness, "check": row},
+                                     "baseline_week": baseline, "fitness": fitness, "check": row},
                                     ensure_ascii=False, indent=1), encoding="utf-8")
             row["saved_to"] = str(p)
     except Exception as e:  # noqa: BLE001
@@ -355,18 +537,25 @@ async def _one(
 
 
 def _table(rows: list[dict[str, Any]]) -> str:
-    mark = {"red": "R", "yellow": "Y", "green": "G", "error": "!"}
-    lines = ["燈|選手|週型|完成|量%|TSB|CTLΔ7d|上週→下週 tri|旗標（括號＝僅供參考）|目標段已做/漏"]
+    mark = {"red": "R", "yellow": "Y", "ack": "A", "green": "G", "error": "!"}
+    lines = ["燈|選手|週型|完成|量%|TSB|CTLΔ7d|上週→下週 tri|旗標（括號＝僅供參考）|目標段已做/漏|教練改"]
     for r in rows:
         rv, ld, ft = r.get("review") or {}, r.get("load") or {}, r.get("fitness") or {}
         done = f"{rv.get('done')}/{rv.get('scheduled')}" if rv else "-"
         load = (f"{ld.get('prev_week_planned_tri'):g}→{ld.get('target_planned_tri'):g}"
                 + (f" ({ld['change_pct']:+.0f}%)" if ld.get("change_pct") is not None else "")) if ld else "-"
+        if ld and ld.get("baseline_planned_tri"):
+            load += f"｜上上週 {ld['baseline_planned_tri']:g}" + (
+                f" ({ld['baseline_change_pct']:+.0f}%)" if ld.get("baseline_change_pct") is not None else "")
         ts = r.get("target_so_far") or {}
         notes = r.get("notes") or []
         flag_txt = "、".join(r.get("flags") or []) or "-"
         if notes:
             flag_txt += "（" + "、".join(notes) + "）"
+        if r.get("ack"):
+            flag_txt += "【已裁示：" + str(r["ack"])[:40] + "】"
+        td = r.get("target_diff")
+        diff_txt = "-" if td is None else ("?" if td.get("baseline") is None else str(td.get("n", 0)))
         vol = rv.get("volume_pct") if rv else None
         lines.append("|".join([
             mark.get(r.get("level"), "?"), str(r.get("athlete_name") or r.get("athlete")),
@@ -374,6 +563,7 @@ def _table(rows: list[dict[str, Any]]) -> str:
             "-" if vol is None else str(vol),
             str(ft.get("tsb", "-")), str(ft.get("ctl_change_7d", "-")), load, flag_txt,
             f"{len(ts.get('done') or [])}/{len(ts.get('missed') or [])}" if ts else "-",
+            diff_txt,
         ]))
     return "\n".join(lines)
 
@@ -394,6 +584,9 @@ async def lo_weekly_check(
     concurrency: int = 3,
     week_types: dict[str, str] | None = None,
     detail: str = "auto",
+    acknowledged: dict[str, str] | None = None,
+    history_days: int = 14,
+    target_diff: bool = True,
 ) -> dict[str, Any]:
     if not athletes:
         return {"isError": True, "error_code": "INVALID_ARGS", "message": "athletes is empty"}
@@ -408,6 +601,7 @@ async def lo_weekly_check(
     sd = Path(save_dir).expanduser() if save_dir else None
     sem = asyncio.Semaphore(max(1, int(concurrency)))
     wts = {str(k).strip(): str(v) for k, v in (week_types or {}).items()}
+    acks = {str(k).strip(): str(v).strip() for k, v in (acknowledged or {}).items() if str(v or "").strip()}
     bad = sorted({v for v in wts.values() if v not in WEEK_TYPES})
     if bad:
         return {"isError": True, "error_code": "INVALID_ARGS",
@@ -419,22 +613,38 @@ async def lo_weekly_check(
                               prev_start=prev_start, prev_end=prev_end, target_start=target_start,
                               target_end=target_end, today=today, incomplete_below=incomplete_below,
                               ramp_warn_pct=ramp_warn_pct, tsb_warn=tsb_warn, save_dir=sd,
-                              week_type=wts.get(str(name).strip(), "normal"))
+                              week_type=wts.get(str(name).strip(), "normal"),
+                              ack=acks.get(str(name).strip()) or None,
+                              history_days=max(0, int(history_days)), want_diff=bool(target_diff))
 
     rows = await asyncio.gather(*(run(a) for a in athletes))
-    order = {"error": 0, "red": 1, "yellow": 2, "green": 3}
+    order = {"error": 0, "red": 1, "yellow": 2, "ack": 3, "green": 4}
     rows = sorted(rows, key=lambda r: order.get(r.get("level"), 9))
     out: dict[str, Any] = {
         "windows": {"review": [review_start, review_end], "prev_full_week": [prev_start, prev_end],
                     "target": [target_start, target_end], "today": today},
         "count": len(rows),
-        "levels": {k: sum(1 for r in rows if r.get("level") == k) for k in ("red", "yellow", "green", "error")},
+        "levels": {k: sum(1 for r in rows if r.get("level") == k)
+                   for k in ("red", "yellow", "ack", "green", "error")},
         "table": _table(rows),
         "athletes": rows,
         "note": ("完成度依 method/0 原則五（游泳公尺、騎車時間、跑步距離），TSS 只比量級。"
                  "負荷比較固定為「下週 vs 上一個完整週」、只計 tri（游騎跑），肌力/其他另列。"
+                 "week_types 的 deload＝上週是減量週，增量改對上上週。A＝本週已裁示（level_raw 是原燈號）。"
+                 "教練改＝目標週對上次讀回快照的差異堂數（?＝沒有快照）；細節用 lo_diff_week。"
                  "燈號只是分流，裁決仍由教練做。"),
     }
+    # 2026/11/28: the three lists the 週檢 acts on, small enough to always travel with the table.
+    def who(r: dict[str, Any]) -> str:
+        return str(r.get("athlete_name") or r.get("athlete"))
+
+    out["tests_done"] = {who(r): [f"{t['date'][5:]} {t['sport']} {t['title']} (id {t['id']})"
+                                  for t in (r.get("review") or {}).get("tests_done") or []]
+                         for r in rows if (r.get("review") or {}).get("tests_done")}
+    out["recheck"] = {who(r): r["recheck"] for r in rows if r.get("recheck")}
+    out["coach_changed"] = {who(r): (r["target_diff"].get("added") or []) + (r["target_diff"].get("deleted") or [])
+                            + (r["target_diff"].get("changed") or [])
+                            for r in rows if (r.get("target_diff") or {}).get("n")}
     # 2026/11/17: 35 athletes' full rows were ~16k tokens of context on top of the files
     # already written to save_dir. With save_dir the table is the response.
     mode = detail if detail in ("table", "rows") else ("table" if sd else "rows")
@@ -516,7 +726,9 @@ def register_lo_weekly(tools: list[Any], handlers: dict[str, Any]) -> None:
             "listed separately). Same-day same-sport unpaired files count as done; tri completion "
             "by volume (`volume_pct`); identical-TSS duplicates flagged; sessions already done in "
             "the target week listed (`target_so_far`). Pass `week_types` so the lamp knows the "
-            "phase. With save_dir the response is the table only (full rows in the per-athlete "
+            "phase and `acknowledged` for what the coach already ruled on. Also returns `tests_done` "
+            "(completed Ramp/CSS/測驗 to interpret), `recheck` (key sessions not yet due when read) "
+            "and `coach_changed` (target week vs last read-back). With save_dir the response is the table only (full rows in the per-athlete "
             "JSON). Read-only. Athletes are resolved by name or ID like `athlete`."
         ),
         input_schema={
@@ -543,9 +755,21 @@ def register_lo_weekly(tools: list[Any], handlers: dict[str, Any]) -> None:
                     "Per athlete (key = the same string as in `athletes`), from the 速查卡: "
                     "off_season = 休賽／自由活動週 (optional sessions are not misses), post_race / "
                     "race_week = load change is not a signal, data_gap = watch not syncing "
-                    "(nothing is called missed). Omitted = normal.")},
+                    "(nothing is called missed), deload = the REVIEW week was a 減量週 (the target "
+                    "week is then compared with the week before it). Omitted = normal.")},
                 "detail": {"type": "string", "enum": ["auto", "table", "rows"], "default": "auto",
                            "description": "auto = table only when save_dir is given, else full rows."},
+                "acknowledged": {"type": "object", "additionalProperties": {"type": "string"}, "description": (
+                    "Per athlete (same key as in `athletes`): one line on what the coach already ruled "
+                    "on this week (from the 速查卡). A red/yellow row is then listed as A (已裁示) with "
+                    "the raw lamp kept in level_raw; the numbers are unchanged.")},
+                "history_days": {"type": "integer", "default": 14, "description": (
+                    "Days before the review window to read for `last_session` (latest swim/bike/run), "
+                    "'N days since the last swim' and 'test with no session in that sport for 7+ days'. "
+                    "0 = skip.")},
+                "target_diff": {"type": "boolean", "default": True, "description": (
+                    "Compare the target week with the last planned read-back snapshot (list fields only; "
+                    "nothing written, snapshot not refreshed) and report how many sessions changed.")},
             },
             "required": ["athletes", "review_start", "review_end", "target_start", "target_end"],
         },
@@ -563,6 +787,9 @@ def register_lo_weekly(tools: list[Any], handlers: dict[str, Any]) -> None:
             concurrency=int(args.get("concurrency", 3)),
             week_types=args.get("week_types") or None,
             detail=str(args.get("detail") or "auto"),
+            acknowledged=args.get("acknowledged") or None,
+            history_days=int(args.get("history_days", 14)),
+            target_diff=bool(args.get("target_diff", True)),
             **{k: args.get(k) for k in keys},
         )
 

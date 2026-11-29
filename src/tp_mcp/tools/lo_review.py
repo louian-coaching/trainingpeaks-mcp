@@ -175,6 +175,24 @@ def _num(val: Any) -> float:
     return float(val) if isinstance(val, (int, float)) else 0.0
 
 
+# 2026/11/28 週檢：Yema 11/25 的有氧游拆成三個檔，另外兩個帶著手錶預設名「Lap Swimming」，
+# 沒被併回去 → 2100 公尺只算到 1000（47.6%）。手錶／平台的預設活動名視同沒有標題。
+_DEVICE_TITLES_EXACT = {
+    "游泳", "泳池游泳", "開放水域游泳", "开放水域游泳", "跑步", "跑步機", "跑步机", "室內跑步", "室内跑步",
+    "越野跑", "騎行", "骑行", "騎車", "骑车", "室內騎車", "室内骑行", "虚拟骑行", "虛擬騎乘", "公路騎行", "公路骑行",
+}
+_DEVICE_TITLE_WORDS = ("swim", "cycling", "ride", "running", "run", "bike")
+
+
+def _is_device_title(title: str) -> bool:
+    t = (title or "").strip()
+    if not t:
+        return True
+    if t in _DEVICE_TITLES_EXACT:
+        return True
+    return t.isascii() and any(w in t.lower() for w in _DEVICE_TITLE_WORDS)
+
+
 def _merge_fragments(workouts: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """FORK: fold a device-split recording into the planned session it belongs to.
 
@@ -188,18 +206,42 @@ def _merge_fragments(workouts: list[dict[str, Any]]) -> tuple[list[dict[str, Any
         return bool(w.get("duration_planned") or w.get("distance_planned_km") or w.get("tss_planned")
                     or planned_distance_m(w.get("description")))
 
+    def room_for(host: dict[str, Any], frag: dict[str, Any]) -> bool:
+        """2026/11/28: a fragment that carries the watch's default activity name
+        ("Lap Swimming", "Indoor Cycling") is folded in only when the planned session
+        it would join is still short of its plan and the sum does not overshoot it —
+        a second, deliberate session on the same day stays an unplanned one."""
+        basis = _basis_for(host)
+        if basis == "distance":
+            plan, key = _planned_km(host)[0], "distance_actual_km"
+        else:
+            plan, key = host.get("duration_planned"), "duration_actual"
+        have, add = host.get(key), frag.get(key)
+        if not (isinstance(plan, (int, float)) and plan > 0 and isinstance(add, (int, float))):
+            return False
+        have = have if isinstance(have, (int, float)) else 0.0
+        # "short of its plan" is judged on what the paired file alone recorded, so a
+        # session split into three files gets all of them back, not just the first.
+        return host.get("_paired_only", have) < 0.9 * plan and have + add <= 1.3 * plan
+
     out = [dict(w) for w in workouts]
     merged: list[dict[str, Any]] = []
     drop: set[int] = set()
     for i, frag in enumerate(out):
-        if frag.get("type") != "completed" or has_plan(frag) or (frag.get("title") or "").strip():
+        title = (frag.get("title") or "").strip()
+        named = bool(title)
+        if frag.get("type") != "completed" or has_plan(frag) or (named and not _is_device_title(title)):
             continue
         host = next((h for j, h in enumerate(out) if j != i and j not in drop
                      and h.get("type") == "completed" and has_plan(h)
                      and str(h.get("date"))[:10] == str(frag.get("date"))[:10]
-                     and h.get("sport") == frag.get("sport")), None)
+                     and h.get("sport") == frag.get("sport")
+                     and (not named or room_for(h, frag))), None)
         if host is None:
             continue
+        if "_paired_only" not in host:
+            basis_key = "distance_actual_km" if _basis_for(host) == "distance" else "duration_actual"
+            host["_paired_only"] = host.get(basis_key) or 0.0
         for key in ("duration_actual", "distance_actual_km", "tss_actual"):
             if isinstance(frag.get(key), (int, float)):
                 host[key] = (host.get(key) or 0) + frag[key]
@@ -207,6 +249,8 @@ def _merge_fragments(workouts: list[dict[str, Any]]) -> tuple[list[dict[str, Any
         merged.append({"fragment_id": frag.get("id"), "into": host.get("id"), "date": str(frag.get("date"))[:10],
                        "sport": frag.get("sport")})
         drop.add(i)
+    for w in out:
+        w.pop("_paired_only", None)
     return [w for i, w in enumerate(out) if i not in drop], merged
 
 
