@@ -97,6 +97,7 @@ class TestListTools:
             "lo_sth_pending",
             "lo_settings_audit",  # FORK 2026-11-16: 設定健檢＋池長
             "lo_set_pool_length",
+            "lo_run_tss_to_pace",  # FORK 2026-11-30: 跑步 TSS 功率→rTSS
             "tp_update_workout",
             "tp_delete_workout",
             "tp_copy_workout",

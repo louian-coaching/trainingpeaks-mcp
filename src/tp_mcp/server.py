@@ -1703,6 +1703,7 @@ from tp_mcp.tools.lo_sth import LO_STH_TOOLS, register_lo_sth  # noqa: E402
 from tp_mcp.tools.lo_sth_ext import LO_STH_EXT_TOOLS, register_lo_sth_ext  # noqa: E402
 from tp_mcp.tools.lo_sth_more import LO_STH_MORE_TOOLS, register_lo_sth_more  # noqa: E402
 from tp_mcp.tools.lo_settings import register_lo_settings  # noqa: E402
+from tp_mcp.tools.lo_run_tss import register_lo_run_tss  # noqa: E402
 from tp_mcp.tools.lo_strength import register_lo_strength  # noqa: E402
 from tp_mcp.tools.lo_sync import register_lo_sync  # noqa: E402
 from tp_mcp.tools.lo_threshold import register_lo_threshold  # noqa: E402
@@ -1752,6 +1753,7 @@ register_lo_sth(TOOLS, _LO_HANDLERS)  # FORK 2026-09-27: StrongTri proxy
 register_lo_sth_ext(TOOLS, _LO_HANDLERS)  # FORK 2026-10-02: STH 提速 A/B/D
 register_lo_sth_more(TOOLS, _LO_HANDLERS)  # FORK 2026-11-16: STH 優化七項（validate 轉接／閾值／待辦）
 register_lo_settings(TOOLS, _LO_HANDLERS)  # FORK 2026-11-16: 設定健檢＋池長寫入
+register_lo_run_tss(TOOLS, _LO_HANDLERS)  # FORK 2026-11-30: 跑步 TSS 功率→配速（rTSS）
 register_lo_version(TOOLS, _LO_HANDLERS)  # FORK 2026-10-03: 重啟偵測
 register_lo_threshold(TOOLS, _LO_HANDLERS)  # FORK 2026-10-03: 閾值驗證寫入（TECH-22/24）
 register_lo_capability(TOOLS, _LO_HANDLERS)  # FORK 2026-10-03: 能力層 PROC-84/85
