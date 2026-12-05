@@ -152,12 +152,14 @@ async def test_normal_week_under_97_percent_of_last_week_is_flagged_without_the_
     assert low["week_type"] == "normal"
 
 
-async def test_deload_week_gets_the_numbers_but_no_below_hints(env):
+async def test_deload_week_is_checked_against_the_recent_peak_not_last_week(env):
     cal = [_w("2026-11-24", "Bike", "有氧耐力", 222), _w("2026-12-01", "Bike", "有氧耐力", 150)]
     with _cal_env(cal):
         deload = await lo_load_baseline("2026-11-30", weeks=1, today="2026-11-29", week_type="Deload")
         plain = await lo_load_baseline("2026-11-30", weeks=1, today="2026-11-29")
-    assert deload["precheck"]["hints"] == [] and deload["precheck"]["vs_last_week"] == 0.68
+    # no "低於上週" hint in a deload week — but 68% of the recent peak is under the PER-06d floor
+    assert deload["precheck"]["hints"] == ["減量週三項 150 是前三週教練改後高點 222 的 68%，低於 75%（PER-06d），差 16.5 TSS"]
+    assert deload["precheck"]["vs_last_week"] == 0.68 and deload["precheck"]["vs_recent_peak"] == 0.68
     assert len(plain["precheck"]["hints"]) == 1 and "屬正常" in plain["precheck"]["hints"][0]
 
 
@@ -198,3 +200,16 @@ async def test_no_ledger_reminder_without_a_learning_dir(env, monkeypatch):
     monkeypatch.setattr(lo_progress, "learning_dir", lambda: None)
     out = await lo_load_baseline("2026-11-16", weeks=1, today="2026-12-05")
     assert "reminders" not in out and "capability_ledger" not in out
+
+
+async def test_deload_floor_uses_the_peak_of_the_last_three_weeks_and_only_in_deload(env):
+    past = [_w("2026-11-10", "Bike", "有氧耐力", 200), _w("2026-11-17", "Bike", "有氧耐力", 240),
+            _w("2026-11-24", "Bike", "有氧耐力", 222)]
+    with _cal_env(past + [_w("2026-12-01", "Bike", "有氧耐力", 185)]):          # 185 / 240 = 77%
+        ok = await lo_load_baseline("2026-11-30", weeks=4, today="2026-11-29", week_type="deload")
+    with _cal_env(past + [_w("2026-12-01", "Bike", "有氧耐力", 170)]):          # 170 / 240 = 71%
+        low = await lo_load_baseline("2026-11-30", weeks=4, today="2026-11-29", week_type="deload")
+        normal = await lo_load_baseline("2026-11-30", weeks=4, today="2026-11-29", week_type="normal")
+    assert ok["precheck"]["hints"] == [] and ok["precheck"]["recent_peak_tri"] == 240
+    assert low["precheck"]["hints"] == ["減量週三項 170 是前三週教練改後高點 240 的 71%，低於 75%（PER-06d），差 10 TSS"]
+    assert not any("減量週" in h for h in normal["precheck"]["hints"]) and normal["precheck"]["vs_recent_peak"] == 0.71

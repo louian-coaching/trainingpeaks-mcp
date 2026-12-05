@@ -123,6 +123,7 @@ def week_delta(edits: list[dict[str, Any]], start: str, end: str) -> dict[str, A
 # weekly_roster.py week types (+ validate_week's); anything else, or none, reads as a normal week
 _NON_BUILD = {"deload", "taper", "off_season", "post_race", "race_week", "data_gap", "transition"}
 _LOAD_FLOOR = 0.97       # a normal week under 97% of last week's coach-edited load gets a hint
+_DELOAD_FLOOR = 0.75     # PER-06d (12/05 教練裁示): a deload week under 75% of the last three weeks' peak gets a hint
 _LEDGER_STALE_DAYS = 8   # the weekly build should log every week; 8+ days = last week was skipped
 
 
@@ -291,9 +292,18 @@ async def lo_load_baseline(week_start: str, weeks: int = 4, today: str | None = 
                              f"{vs_last:.0%}，差 {gap:g} TSS{tail}")
             if last_row["swim_m"] and target_row["swim_m"] < 0.95 * last_row["swim_m"]:
                 hints.append(f"游泳 {target_row['swim_m']:g} 公尺低於上週教練改後的 {last_row['swim_m']:g}{tail}")
+        # FORK 2026-12-05 (PER-06d, coach menu): my deload weeks sat at 64–82% of the last three
+        # weeks' coach-edited peak (median 68%, n=5); the coach left them at 71–93% (median 82%)
+        # and raised 4 of the 5. PER-06 says 70–80%.
+        peak = max((r["coach_tri"] for r in rows[-3:]), default=0.0)
+        vs_peak = target_row["coach_tri"] / peak if peak else None
+        if week_type == "deload" and vs_peak is not None and vs_peak < _DELOAD_FLOOR:
+            hints.append(f"減量週三項 {target_row['coach_tri']:g} 是前三週教練改後高點 {peak:g} 的 {vs_peak:.0%}，"
+                         f"低於 75%（PER-06d），差 {round(_DELOAD_FLOOR * peak - target_row['coach_tri'], 1):g} TSS")
         out["precheck"] = {"tri": target_row["coach_tri"], "mine_tri": target_row["mine_tri"],
                            "ratio": target_row["ratio"], "edits": target_row["edits"],
                            "vs_last_week": vs_last,
+                           "recent_peak_tri": peak, "vs_recent_peak": round(vs_peak, 2) if vs_peak else None,
                            "swim_m": target_row["swim_m"], "swim_m_mine": target_row["swim_m_mine"],
                            "easy": target_row["easy"],
                            "rest": target_row["rest"], "aerobic": target_row["aerobic"],
@@ -303,6 +313,7 @@ async def lo_load_baseline(week_start: str, weeks: int = 4, today: str | None = 
                    "swim_m＝課表本體加總的游泳公尺（教練改後）；swim_m_mine 扣掉教練在本體加的公尺與整堂新增的游泳課"
                    "（刪掉的游泳課帳本沒記公尺，不扣）。一般週三項低於上週教練改後的 97% 才提示；week_type 給 deload／"
                    "taper／race_week／post_race／off_season／data_gap 時不發「低於」類提示。"
+                   "減量週（deload）另比前三週教練改後的最高一週：低於 75% 提示（PER-06d）。"
                    "數字只供送審，量級與週型由教練決定。")
     return out
 
@@ -315,7 +326,8 @@ def register_lo_baseline(tools: list[Any], handlers: dict[str, Any]) -> None:
         description=(
             "排課前置：這位選手近 N 個完整週「我排的三項 TSS → 教練改後」與比值、游泳公尺數（我排 → 教練改後）、"
             "教練改後每週的輕鬆課／休息日／有氧課數、教練刪掉的輕鬆課與休息日數、上一週教練改後的有氧課與輕鬆課"
-            "清單（當範本）；目標週已建課時另回 precheck（三項量、游泳公尺、輕鬆課＋休息日數對照上週與常態的提示）。"
+            "清單（當範本）；目標週已建課時另回 precheck（三項量、游泳公尺、輕鬆課＋休息日數對照上週與常態的提示；"
+            "減量週低於前三週高點 75% 的提示）。"
             "reminders＝能力帳本超過 8 天沒入帳時提醒跑 lo_capability_scan。唯讀，只給數字與提示。"),
         input_schema={"type": "object", "properties": {
             "athlete": {"type": "string", "description": "Target athlete name or ID (coach accounts only)."},
