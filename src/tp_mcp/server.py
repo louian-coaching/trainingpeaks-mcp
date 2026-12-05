@@ -2629,6 +2629,13 @@ async def call_tool(name: str, arguments: dict[str, Any] | None = None) -> list[
         return [TextContent(type="text", text=json.dumps(result, indent=2))]
 
     except Exception as e:
+        # FORK 2026-12-05: an expected failure with a fixed, secret-free message (lo_sth:
+        # token expired, StrongTri unreachable) is an answer, not an internal error.
+        if getattr(e, "lo_public", False) is True:
+            logger.warning("Tool %s: %s", name, getattr(e, "error_code", "API_ERROR"))
+            return [TextContent(type="text", text=json.dumps(
+                {"isError": True, "error_code": getattr(e, "error_code", "API_ERROR"), "message": str(e)},
+                indent=2, ensure_ascii=False))]
         logger.exception("Error in tool %s", name)
         # FORK 2026-11-17: "Check server logs" was a dead end — the logs are not readable
         # from the session that hit the error. Say what it was and keep the traceback.

@@ -268,3 +268,77 @@ def test_delete_verified_dry_run_lists_targets_only():
                                             client_factory=lambda: fc))
     assert out["targets"] == [{"id": "101238", "date": "2026-10-29", "title": "換項跑", "sport": "RUN"}]
     assert not [1 for t, _ in fc.calls if t == "delete_workout"]
+
+
+# ---------------------------------------------------------------------------
+# FORK 2026-12-05: retry a connection that was never made; name the 401 and the dead line
+# ---------------------------------------------------------------------------
+class _FakeHttp:
+    def __init__(self, script):
+        self.script, self.calls = list(script), 0
+
+    async def post(self, url, headers=None, json=None):
+        import httpx
+
+        self.calls += 1
+        step = self.script.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        status, body = step
+        return httpx.Response(status, headers={"content-type": "application/json"},
+                              json=body if body is not None else {"jsonrpc": "2.0", "id": json.get("id"),
+                                                                  "result": {"ok": True}})
+
+
+def _client(script, monkeypatch):
+    monkeypatch.setattr(lo_sth, "_RETRY_WAIT_S", 0)
+    c = lo_sth.StrongTriClient("https://sth.example/mcp", {"Authorization": "Bearer x"})
+    c._http = _FakeHttp(script)
+    return c
+
+
+async def test_connect_error_is_retried_once_then_succeeds(monkeypatch):
+    import httpx
+
+    c = _client([httpx.ConnectError("no route"), (200, None)], monkeypatch)
+    await c._rpc("tools/list", {})
+    assert c._http.calls == 2
+
+
+async def test_two_connect_failures_come_back_as_a_named_error(monkeypatch):
+    import httpx
+
+    c = _client([httpx.ConnectTimeout("slow"), httpx.ConnectError("no route")], monkeypatch)
+    with pytest.raises(lo_sth.StrongTriUnreachable) as ei:
+        await c._rpc("tools/list", {})
+    assert ei.value.error_code == "STH_UNREACHABLE" and c._http.calls == 2
+
+
+async def test_read_timeout_is_not_retried(monkeypatch):
+    import httpx
+
+    c = _client([httpx.ReadTimeout("the write may have landed"), (200, None)], monkeypatch)
+    with pytest.raises(httpx.ReadTimeout):
+        await c._rpc("tools/call", {"name": "update_schedule"})
+    assert c._http.calls == 1
+
+
+async def test_401_is_a_token_error_with_a_fixed_message(monkeypatch):
+    c = _client([(401, {"error": "Invalid or expired MCP token SECRET-abc"})], monkeypatch)
+    with pytest.raises(lo_sth.StrongTriAuthError) as ei:
+        await c._rpc("tools/list", {})
+    assert ei.value.error_code == "STH_TOKEN_EXPIRED" and "SECRET" not in str(ei.value)
+
+
+async def test_call_tool_returns_the_named_error_instead_of_an_internal_one(monkeypatch):
+    import json as _json
+
+    import tp_mcp.server as srv
+
+    async def expired(args):
+        raise lo_sth.StrongTriAuthError()
+
+    monkeypatch.setitem(srv._TOOL_HANDLERS, "tp_auth_status", expired)
+    payload = _json.loads((await srv.call_tool("tp_auth_status", {}))[0].text)
+    assert payload["error_code"] == "STH_TOKEN_EXPIRED" and "error_type" not in payload
+    assert "Token 過期" in payload["message"]

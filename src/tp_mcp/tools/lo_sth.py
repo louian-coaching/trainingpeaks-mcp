@@ -56,6 +56,39 @@ def _parse_rpc(resp: httpx.Response, want_id: int) -> dict[str, Any]:
     return resp.json()
 
 
+# FORK 2026-12-05 (coach menu): tool_errors.log 11/18–12/04 held 13 entries and 11 were here —
+# 8 timeouts / dropped connections and 3 × "HTTP 401 Invalid or expired MCP token". All of
+# them surfaced as "An internal error occurred (RuntimeError)". Two changes:
+#   * a connection that was never established (ConnectError / ConnectTimeout) means the request
+#     was not sent, so one retry cannot double-write; read timeouts and dropped replies are NOT
+#     retried — the write may have landed;
+#   * 401 and "still unreachable" come back as named errors with a fixed, secret-free message.
+_RETRY_WAIT_S = 1.5
+
+
+class LoPublicError(RuntimeError):
+    """An expected failure whose message is a fixed string that is safe to show (server.call_tool
+    returns ``error_code`` + ``message`` for it and writes no traceback)."""
+    lo_public = True
+    error_code = "API_ERROR"
+
+
+class StrongTriAuthError(LoPublicError):
+    error_code = "STH_TOKEN_EXPIRED"
+
+    def __init__(self) -> None:
+        super().__init__("StrongTri 回 401：MCP Token 過期或無效。請教練到 StrongTri 重新產生 Token、"
+                         "更新設定後重啟 Claude desktop；這不是網路問題，重試沒有用。")
+
+
+class StrongTriUnreachable(LoPublicError):
+    error_code = "STH_UNREACHABLE"
+
+    def __init__(self) -> None:
+        super().__init__("StrongTri 連不上（連線沒有建立，已重試一次）。請求沒有送出去，沒有寫入任何東西；"
+                         "稍後再呼叫一次即可。")
+
+
 class StrongTriClient:
     def __init__(self, url: str, headers: dict[str, str], timeout: float = 120.0):
         self.url = url
@@ -85,16 +118,26 @@ class StrongTriClient:
             h["Mcp-Session-Id"] = self._session
         return h
 
-    async def _notify(self, method: str) -> None:
+    async def _post(self, payload: dict[str, Any]) -> httpx.Response:
         assert self._http
-        await self._http.post(self.url, headers=self._hdr(),
-                              json={"jsonrpc": "2.0", "method": method})
+        for attempt in (1, 2):
+            try:
+                return await self._http.post(self.url, headers=self._hdr(), json=payload)
+            except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+                if attempt == 2:
+                    raise StrongTriUnreachable() from e
+                await asyncio.sleep(_RETRY_WAIT_S)
+        raise AssertionError("unreachable")
+
+    async def _notify(self, method: str) -> None:
+        await self._post({"jsonrpc": "2.0", "method": method})
 
     async def _rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         assert self._http
         self._id += 1
-        r = await self._http.post(self.url, headers=self._hdr(),
-                                  json={"jsonrpc": "2.0", "id": self._id, "method": method, "params": params})
+        r = await self._post({"jsonrpc": "2.0", "id": self._id, "method": method, "params": params})
+        if r.status_code == 401:
+            raise StrongTriAuthError()
         if r.status_code >= 400:
             raise RuntimeError(f"STH HTTP {r.status_code}: {r.text[:300]}")
         sid = r.headers.get("mcp-session-id")

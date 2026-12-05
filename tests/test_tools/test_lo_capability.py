@@ -158,3 +158,8 @@ async def test_brief_rows_by_default_for_more_than_three_athletes():
                    "saved_to": "/tmp/a.json", "logged": 2, "not_logged": 1}
     assert "bike" in few["athletes"][0] and "progress" in few["athletes"][0]
     assert "bike" not in forced["athletes"][0] and forced["athletes"][0]["logged"] == 2
+
+
+def test_brief_accepts_the_string_form_a_stale_tool_list_sends():
+    assert [cap._as_bool(v) for v in (True, False, "true", " False ", "yes", None, 1)] == \
+        [True, False, True, False, None, None, None]

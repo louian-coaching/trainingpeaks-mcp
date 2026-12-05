@@ -707,6 +707,15 @@ async def _easy_runs(ws: list[dict[str, Any]], end: str, metrics: Any, keys: lis
     return out
 
 
+def _as_bool(v: Any) -> bool | None:
+    """A session that loaded the tool list before `brief` existed sends it as the string "true"."""
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str) and v.strip().lower() in ("true", "false"):
+        return v.strip().lower() == "true"
+    return None
+
+
 def _brief(row: dict[str, Any]) -> dict[str, Any]:
     """One line per athlete for roster runs: who, level, flags, where the full JSON is, what was logged."""
     c = _compact(row)
@@ -807,7 +816,7 @@ async def lo_capability_scan(
     easy_index: bool = True,
     wellness: bool = True,
     power_runners: list[str] | None = None,
-    time_budget_s: float = 90.0,
+    time_budget_s: float = 75.0,
     brief: bool | None = None,
 ) -> dict[str, Any]:
     if not athletes:
@@ -923,9 +932,11 @@ def register_lo_capability(tools: list[Any], handlers: dict[str, Any]) -> None:
                              "description": "PER-79c: resting HR 7-day +3 bpm, HRV saturation pattern."},
                 "power_runners": {"type": "array", "items": {"type": "string"},
                                   "description": "Athletes whose PER-79b index uses NP instead of speed."},
-                "time_budget_s": {"type": "number", "default": 90,
+                "time_budget_s": {"type": "number", "default": 75,
                                   "description": "Past this many seconds no new athlete is started; the rest come "
-                                                 "back in `pending` — call again with only those. 0 = no limit."},
+                                                 "back in `pending` — call again with only those. 0 = no limit. "
+                                                 "The caller waits ~140 s and one athlete can take 50 s+ "
+                                                 "(12/05: 80 was fine, 105 timed out)."},
                 "brief": {"type": "boolean",
                           "description": "One line per athlete (level, flags, saved_to, logged). "
                                          "Default: true when more than 3 athletes are passed."},
@@ -947,8 +958,8 @@ def register_lo_capability(tools: list[Any], handlers: dict[str, Any]) -> None:
             segments=bool(args.get("segments", True)), gates=bool(args.get("gates", True)),
             easy_index=bool(args.get("easy_index", True)), wellness=bool(args.get("wellness", True)),
             power_runners=list(args.get("power_runners") or []) or None,
-            time_budget_s=float(args.get("time_budget_s", 90)),
-            brief=args.get("brief") if isinstance(args.get("brief"), bool) else None,
+            time_budget_s=float(args.get("time_budget_s", 75)),
+            brief=_as_bool(args.get("brief")),
         )
 
     handlers["lo_capability_scan"] = _h
