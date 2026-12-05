@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from tp_mcp.tools import lo_review, settings, workouts
-from tp_mcp.tools.lo_threshold import lo_update_threshold_verified, scan_stale_text
+from tp_mcp.tools.lo_threshold import _collateral, lo_update_threshold_verified, scan_stale_text
 
 
 def _settings(bike_ftp=250, default_ftp=240, lthr_run=168, run_speed=1000 / 280):
@@ -285,3 +285,52 @@ async def test_rewrite_method_puts_full_array_with_new_method():
     assert r["success"] is True and put["path"] == "heartratezones"
     assert put["payload"][0] == groups[0]
     assert put["payload"][1]["calculationMethod"] == 3 and put["payload"][1]["maximumHeartRate"] == 185
+
+
+# ---------------------------------------------------------------------------
+# FORK 2026-12-05 (TECH-63): collateral check matches sets by workoutTypeId, not by position
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_new_sport_set_inserted_before_the_others_is_not_collateral():
+    st = _hr_state()
+    run_before = copy.deepcopy(next(g for g in st["heartRateZones"] if g["workoutTypeId"] == 3))
+
+    async def fake_create(**kw):      # 11/19 Nash Liao: TP put the new bike set in front of the run set
+        pos = next(i for i, g in enumerate(st["heartRateZones"]) if g["workoutTypeId"] == 3)
+        st["heartRateZones"].insert(pos, {"workoutTypeId": 2, "threshold": kw["threshold"],
+                                          "calculationMethod": kw["calculation_method"],
+                                          "zones": [{"minimum": 0, "maximum": 150}],
+                                          "restingHeartRate": kw.get("resting_hr"),
+                                          "maximumHeartRate": kw.get("max_hr")})
+        return {"success": True, "created": True}
+    fs = FakeSettings(st, lambda s, k: None)
+    p1, p2 = _common()
+    with p1, p2, patch.multiple(settings, tp_get_athlete_settings=AsyncMock(side_effect=fs.get),
+                                tp_create_zones=AsyncMock(side_effect=fake_create)):
+        r = await lo_update_threshold_verified(today="2026-10-04", kind="lthr", value=151,
+                                               hr_workout_type="bike", create_if_missing=True)
+    assert r.get("isError") is not True and r["created"] is True and "collateral" not in r
+    assert next(g for g in st["heartRateZones"] if g["workoutTypeId"] == 3) == run_before
+
+
+def test_collateral_by_id_still_catches_a_real_change_a_removed_set_and_an_extra_set():
+    before = _settings()
+    after = copy.deepcopy(before)
+    after["powerZones"].insert(0, after["powerZones"].pop())          # same sets, other order → nothing
+    assert _collateral(before, after, "powerZones", 1, 2) == []
+    after["powerZones"][1]["threshold"] = 999                          # Default (id 0) really changed
+    got = _collateral(before, after, "powerZones", 1, 2)
+    assert [(c["workoutTypeId"], c["threshold_before"], c["threshold_after"]) for c in got] == [(0, 240, 999)]
+    gone = copy.deepcopy(before)
+    gone["heartRateZones"] = gone["heartRateZones"][:1]                # the run HR set disappeared
+    extra = copy.deepcopy(before)
+    extra["speedZones"].append({"workoutTypeId": 1, "threshold": 1.2, "zones": []})   # a set nobody asked for
+    assert [c["workoutTypeId"] for c in _collateral(before, gone, "powerZones", 1, 2)] == [3]
+    assert [c["workoutTypeId"] for c in _collateral(before, extra, "powerZones", 1, 2)] == [1]
+
+
+def test_collateral_falls_back_to_position_without_unique_ids():
+    before = {"powerZones": [{"threshold": 240}, {"threshold": 250}]}
+    after = {"powerZones": [{"threshold": 241}, {"threshold": 260}]}
+    got = _collateral(before, after, "powerZones", 1, 2)
+    assert [(c["index"], c["threshold_after"]) for c in got] == [(0, 241)]

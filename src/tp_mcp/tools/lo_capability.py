@@ -27,6 +27,7 @@ import datetime as dt
 import json
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -706,6 +707,17 @@ async def _easy_runs(ws: list[dict[str, Any]], end: str, metrics: Any, keys: lis
     return out
 
 
+def _brief(row: dict[str, Any]) -> dict[str, Any]:
+    """One line per athlete for roster runs: who, level, flags, where the full JSON is, what was logged."""
+    c = _compact(row)
+    out = {k: c[k] for k in ("athlete", "athlete_name", "athlete_id", "level", "flags", "saved_to")
+           if c.get(k) not in (None, [], "")}
+    pr = c.get("progress") or {}
+    if pr.get("logged") or pr.get("not_logged"):
+        out["logged"], out["not_logged"] = pr.get("logged") or 0, pr.get("not_logged") or 0
+    return out
+
+
 def _compact(row: dict[str, Any]) -> dict[str, Any]:
     """Keep the response small: drop per-session lists, keep verdicts."""
     out = {k: row.get(k) for k in ("athlete", "athlete_name", "athlete_id", "level", "flags", "saved_to")
@@ -795,6 +807,8 @@ async def lo_capability_scan(
     easy_index: bool = True,
     wellness: bool = True,
     power_runners: list[str] | None = None,
+    time_budget_s: float = 90.0,
+    brief: bool | None = None,
 ) -> dict[str, Any]:
     if not athletes:
         return {"isError": True, "error_code": "INVALID_ARGS", "message": "athletes is empty"}
@@ -809,23 +823,39 @@ async def lo_capability_scan(
         return {"isError": True, "error_code": "INVALID_ARGS", "message": str(e)}
     sd = Path(save_dir).expanduser() if save_dir else None
     sem = asyncio.Semaphore(max(1, int(concurrency)))
+    # FORK 2026-12-05: six athletes with a 21-day window ran past the caller's ~140 s wait (the
+    # scan kept going on the Mac, but the reply was lost). Past the budget no new athlete is
+    # started; the ones not reached come back in `pending` for the next call — the same
+    # contract as lo_sth_prep_weeks. Everything already analysed is in the ledger, so a
+    # repeat call costs nothing for them.
+    t0 = time.monotonic()
+    pending: list[str] = []
 
-    async def run(a: str) -> dict[str, Any]:
+    async def run(a: str) -> dict[str, Any] | None:
         async with sem:
+            if time_budget_s and time.monotonic() - t0 > float(time_budget_s):
+                pending.append(str(a).strip())
+                return None
             return await _one(str(a).strip(), end=end, window_days=window_days, history_days=history_days,
                               max_per_sport=max_per_sport, heat_c=heat_c, bike_if_max=bike_if_max,
                               ef_up_pct=ef_up_pct, peaks=peaks, save_dir=sd, ledger=ledger, swim=swim,
                               weather=weather, max_swims=max_swims, segments=segments, gates=gates,
                               easy_index=easy_index, wellness=wellness, power_runners=power_runners)
 
-    rows = await asyncio.gather(*(run(a) for a in athletes))
+    rows = [r for r in await asyncio.gather(*(run(a) for a in athletes)) if r is not None]
     order = {"error": 0, "red": 1, "yellow": 2, "green": 3}
     rows = sorted(rows, key=lambda r: order.get(r.get("level"), 9))
+    if brief is None:
+        brief = len(athletes) > 3       # a roster run only needs the table; details are in save_dir
+    out_rows = [_brief(r) if brief else _compact(r) for r in rows]
     return {
         "end": end, "count": len(rows),
         "levels": {k: sum(1 for r in rows if r.get("level") == k) for k in ("red", "yellow", "green", "error")},
         "table": _table(rows),
-        "athletes": [_compact(r) for r in rows],
+        "athletes": out_rows,
+        **({"pending": pending,
+            "pending_note": (f"超過 {float(time_budget_s):g} 秒沒輪到 {len(pending)} 位："
+                             "下一次只帶 pending 這幾位再呼叫")} if pending else {}),
         "note": ("漂移／EF 取 TP 分析摘要的 Pw:Hr、Pa:Hr、EF（完整檔計算，非 12 秒取樣）。"
                  "穩態長課＝標題 有氧耐力／長距離騎乘／長跑（排除熱訓練、間歇類）。"
                  "TP 摘要沒有氣溫：熱天的紅燈是待確認，不是結論。閾值新鮮度（8f ③）仍走 athlete_card.py。"
@@ -893,6 +923,12 @@ def register_lo_capability(tools: list[Any], handlers: dict[str, Any]) -> None:
                              "description": "PER-79c: resting HR 7-day +3 bpm, HRV saturation pattern."},
                 "power_runners": {"type": "array", "items": {"type": "string"},
                                   "description": "Athletes whose PER-79b index uses NP instead of speed."},
+                "time_budget_s": {"type": "number", "default": 90,
+                                  "description": "Past this many seconds no new athlete is started; the rest come "
+                                                 "back in `pending` — call again with only those. 0 = no limit."},
+                "brief": {"type": "boolean",
+                          "description": "One line per athlete (level, flags, saved_to, logged). "
+                                         "Default: true when more than 3 athletes are passed."},
             },
             "required": ["athletes"],
         },
@@ -911,6 +947,8 @@ def register_lo_capability(tools: list[Any], handlers: dict[str, Any]) -> None:
             segments=bool(args.get("segments", True)), gates=bool(args.get("gates", True)),
             easy_index=bool(args.get("easy_index", True)), wellness=bool(args.get("wellness", True)),
             power_runners=list(args.get("power_runners") or []) or None,
+            time_budget_s=float(args.get("time_budget_s", 90)),
+            brief=args.get("brief") if isinstance(args.get("brief"), bool) else None,
         )
 
     handlers["lo_capability_scan"] = _h

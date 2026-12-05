@@ -1,5 +1,6 @@
 """lo_capability_scan: classification, decoupling verdicts, EF trend, grey zone, wiring."""
 
+import asyncio
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -122,3 +123,38 @@ async def test_scan_end_to_end(tmp_path):
 async def test_scan_rejects_bad_args():
     assert (await cap.lo_capability_scan([]))["error_code"] == "INVALID_ARGS"
     assert (await cap.lo_capability_scan(["x"], peaks="sometimes"))["error_code"] == "INVALID_ARGS"
+
+
+# ---------------------------------------------------------------------------
+# FORK 2026-12-05: time budget + pending, brief rows for roster runs
+# ---------------------------------------------------------------------------
+def _fake_one(delay=0.0):
+    async def one(a, **_kw):
+        await asyncio.sleep(delay)
+        return {"athlete": a, "athlete_name": a.upper(), "athlete_id": 1, "level": "green", "flags": [],
+                "saved_to": f"/tmp/{a}.json", "bike": {"note": "x"},
+                "progress": {"logged": 2, "not_logged": [{"workout_id": "9"}], "swims": [{"date": "2026-12-01"}]}}
+    return one
+
+
+@pytest.mark.asyncio
+async def test_time_budget_stops_starting_new_athletes_and_lists_them_as_pending():
+    with patch.object(cap, "_one", _fake_one(0.05)):
+        r = await cap.lo_capability_scan(["a", "b", "c"], end="2026-12-05", concurrency=1, time_budget_s=0.01)
+        whole = await cap.lo_capability_scan(["a", "b", "c"], end="2026-12-05", concurrency=1, time_budget_s=0)
+    assert [x["athlete"] for x in r["athletes"]] == ["a"] and r["count"] == 1
+    assert r["pending"] == ["b", "c"] and "2 位" in r["pending_note"]
+    assert whole["count"] == 3 and "pending" not in whole
+
+
+@pytest.mark.asyncio
+async def test_brief_rows_by_default_for_more_than_three_athletes():
+    with patch.object(cap, "_one", _fake_one()):
+        many = await cap.lo_capability_scan(["a", "b", "c", "d"], end="2026-12-05")
+        few = await cap.lo_capability_scan(["a", "b"], end="2026-12-05")
+        forced = await cap.lo_capability_scan(["a"], end="2026-12-05", brief=True)
+    row = many["athletes"][0]
+    assert row == {"athlete": "a", "athlete_name": "A", "athlete_id": 1, "level": "green",
+                   "saved_to": "/tmp/a.json", "logged": 2, "not_logged": 1}
+    assert "bike" in few["athletes"][0] and "progress" in few["athletes"][0]
+    assert "bike" not in forced["athletes"][0] and forced["athletes"][0]["logged"] == 2

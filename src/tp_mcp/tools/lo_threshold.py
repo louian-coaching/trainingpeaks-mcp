@@ -117,22 +117,43 @@ def _landed_ok(kind: str, expected: float, landed: Any) -> bool:
     return round(landed) == round(expected)
 
 
-def _collateral(before: dict[str, Any], after: dict[str, Any], key: str, idx: int | None) -> list[dict[str, Any]]:
-    """Zone sets that changed but were not the target (TECH-24)."""
+def _collateral(before: dict[str, Any], after: dict[str, Any], key: str, idx: int | None,
+                wtid: int | None = None) -> list[dict[str, Any]]:
+    """Zone sets that changed but were not the target (TECH-24).
+
+    FORK 2026-12-05 (TECH-63): sets are matched by ``workoutTypeId``, not by array position.
+    TP inserts a newly created sport set in front of the existing ones (11/19: a new bike HR
+    set landed before the run set), so every later set moved one place and read as changed
+    although nothing in it had. Position matching stays only as the fallback for an array
+    whose sets carry no usable, unique id."""
+    def row(k: str, i: int, gb: Any, ga: Any) -> dict[str, Any]:
+        wt = (ga or gb or {}).get("workoutTypeId") if isinstance(ga or gb, dict) else None
+        return {"array": k, "index": i, "workoutTypeId": wt,
+                "threshold_before": (gb or {}).get("threshold") if isinstance(gb, dict) else None,
+                "threshold_after": (ga or {}).get("threshold") if isinstance(ga, dict) else None}
+
     out = []
     for k in _ZONE_KEYS:
         b, a = before.get(k) or [], after.get(k) or []
-        n = max(len(b), len(a))
-        for i in range(n):
+        ids_b = [g.get("workoutTypeId") if isinstance(g, dict) else None for g in b]
+        ids_a = [g.get("workoutTypeId") if isinstance(g, dict) else None for g in a]
+        if (wtid is not None and None not in ids_b and None not in ids_a
+                and len(set(ids_b)) == len(ids_b) and len(set(ids_a)) == len(ids_a)):
+            for wt in dict.fromkeys(ids_b + ids_a):
+                if k == key and wt == wtid:
+                    continue
+                gb = b[ids_b.index(wt)] if wt in ids_b else None
+                ga = a[ids_a.index(wt)] if wt in ids_a else None
+                if gb != ga:
+                    out.append(row(k, ids_a.index(wt) if wt in ids_a else ids_b.index(wt), gb, ga))
+            continue
+        for i in range(max(len(b), len(a))):
             if k == key and i == idx:
                 continue
             gb = b[i] if i < len(b) else None
             ga = a[i] if i < len(a) else None
             if gb != ga:
-                wt = (ga or gb or {}).get("workoutTypeId") if isinstance(ga or gb, dict) else None
-                out.append({"array": k, "index": i, "workoutTypeId": wt,
-                            "threshold_before": (gb or {}).get("threshold") if isinstance(gb, dict) else None,
-                            "threshold_after": (ga or {}).get("threshold") if isinstance(ga, dict) else None})
+                out.append(row(k, i, gb, ga))
     return out
 
 
@@ -442,7 +463,7 @@ async def lo_update_threshold_verified(
         landed = (g_after or {}).get("threshold")
         out["after"] = {"threshold": landed, "display": _display(kind, landed)}
         out["zones"] = {"before": _bands(group), "after": _bands(g_after)}
-        collateral = _collateral(before, after, key, idx if idx is not None else idx_after)
+        collateral = _collateral(before, after, key, idx if idx is not None else idx_after, wtid)
         ok = _landed_ok(kind, expected, landed)
         # FORK 2026-11-16: HR anchors are part of what was sent — verify them too
         anchor_miss = []
