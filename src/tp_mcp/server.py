@@ -1698,6 +1698,7 @@ _ATHLETE_PARAM = {
 # _TOOL_HANDLERS right after it is created.
 from tp_mcp.tools.lo_baseline import register_lo_baseline  # noqa: E402
 from tp_mcp.tools.lo_hide import register_lo_hide  # noqa: E402
+from tp_mcp.tools.lo_signals import register_lo_signals  # noqa: E402
 from tp_mcp.tools.lo_capability import register_lo_capability  # noqa: E402
 from tp_mcp.tools.lo_review import register_lo_review  # noqa: E402
 from tp_mcp.tools.lo_sth import LO_STH_TOOLS, register_lo_sth  # noqa: E402
@@ -1765,9 +1766,11 @@ register_lo_plans(TOOLS, _LO_HANDLERS)  # FORK 2026-11-12: 訓練計劃建立／
 register_lo_plan_strength(TOOLS, _LO_HANDLERS)  # FORK 2026-11-18: 計劃裡的 Strength Builder 課
 register_lo_baseline(TOOLS, _LO_HANDLERS)  # FORK 2026-11-17: 建課前置——教練改後的量級與課型常態
 register_lo_hide(TOOLS, _LO_HANDLERS)  # FORK 2026-12-08: 排完整週後一次隱藏（教練在 TP 網頁公開）
+register_lo_signals(TOOLS, _LO_HANDLERS)  # FORK 2026-12-08: 每日訊號帳本——選手在課上留了什麼
 register_lo_verify_batch(TOOLS, _LO_HANDLERS)  # FORK 2026-11-22: 批次逐段驗收（閾值疑低估掃描）
 _ATHLETE_EXEMPT_TOOLS |= set(LO_STH_TOOLS) | set(LO_STH_EXT_TOOLS) | set(LO_STH_MORE_TOOLS)  # STH 用 tri_user_id，不吃 TP athlete
 _ATHLETE_EXEMPT_TOOLS.add("lo_weekly_check")  # takes its own `athletes` list
+_ATHLETE_EXEMPT_TOOLS.add("lo_daily_signals")  # FORK 2026-12-08: takes its own `athletes` list
 _ATHLETE_EXEMPT_TOOLS.add("lo_version")  # local, not athlete-scoped
 _ATHLETE_EXEMPT_TOOLS.add("lo_capability_scan")  # takes its own `athletes` list
 _ATHLETE_EXEMPT_TOOLS.add("lo_settings_audit")  # FORK 2026-11-16: takes its own `athletes` list
@@ -1884,6 +1887,7 @@ _READ_ONLY_EXTRA = {  # FORK: lo_ read tools
     "tp_auth_status", "lo_get_week_for_validate", "lo_diff_week", "lo_weekly_check", "lo_load_baseline",
     "lo_version", "lo_capability_scan", "lo_weather_history", "lo_weather_forecast",
     "lo_plan_get_workouts", "lo_plan_get_strength_workouts", "lo_verify_intervals_batch",
+    "lo_daily_signals",
 }
 
 # Irrecoverable data removal. Everything else that writes is recoverable by a

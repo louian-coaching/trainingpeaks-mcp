@@ -65,6 +65,7 @@ class TestListTools:
             "lo_weekly_check",
             "lo_load_baseline",
             "lo_hide_week",
+            "lo_daily_signals",  # FORK 2026-12-08
             "lo_sweep_readbacks",
             "lo_version",
             "lo_update_threshold_verified",
