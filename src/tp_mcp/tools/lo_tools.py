@@ -110,7 +110,13 @@ _UPDATE_FIELDS = (
 )
 
 #: Fields tp_get_workout does not echo, so they can be sent but not verified.
-_UNVERIFIABLE = {"subtype_id", "tags", "athlete_comment", "coach_comment", "is_hidden"}
+_UNVERIFIABLE = {"subtype_id", "tags", "athlete_comment", "coach_comment"}
+
+
+def _unverifiable(field: str, detail: dict[str, Any]) -> bool:
+    """FORK 2026-12-08: tp_get_workout now returns ``is_hidden``, so a hide can be checked —
+    unless the read-back carries no value for it, in which case it stays unverifiable."""
+    return field in _UNVERIFIABLE or (field == "is_hidden" and detail.get("is_hidden") is None)
 
 #: These must go in their own PUT (TECH-37).
 _STRUCTURE_KEYS = ("structured_workout", "structure")
@@ -272,7 +278,7 @@ def _verify(sent: dict[str, Any], detail: dict[str, Any], verbose: bool = False)
     report: dict[str, Any] = {}
     bad: list[str] = []
     for field, value in sent.items():
-        if field in _UNVERIFIABLE:
+        if _unverifiable(field, detail):
             report[field] = {"sent": value, "landed": None, "ok": None, "note": "not echoed by tp_get_workout"}
             continue
         landed = _landed_value(field, detail)
@@ -423,7 +429,7 @@ async def _update_verified(workout_id: str, verbose: bool = False, **fields: Any
         "sport": after.get("sport"),
         "date": after.get("date"),
         "verified": report,
-        "unverifiable": sorted(k for k in sent if k in _UNVERIFIABLE),
+        "unverifiable": sorted(k for k in sent if _unverifiable(k, after)),
         "steps": steps,
         "warnings": warnings,
     }

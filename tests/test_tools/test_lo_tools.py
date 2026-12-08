@@ -279,8 +279,20 @@ class TestUpdateVerified:
         with _wire(fake):
             r = await lo_update_workout_verified("1001", tags="kona", is_hidden=False, title="T")
         assert r["success"] is True
-        assert r["unverifiable"] == ["is_hidden", "tags"]
+        # FORK 2026-12-08: is_hidden is read back now, so it is verified like any other field
+        assert r["unverifiable"] == ["tags"] and r["verified"]["is_hidden"]["ok"] is True
         assert r["verified"]["tags"]["ok"] is None
+
+    @pytest.mark.asyncio
+    async def test_hide_that_does_not_land_fails_and_a_silent_read_back_stays_unverifiable(self):
+        stuck = FakeTP({**_detail(), "is_hidden": False}, stuck={"is_hidden"})
+        with _wire(stuck):
+            bad = await lo_update_workout_verified("1001", is_hidden=True)
+        assert bad["error_code"] == "WRITE_NOT_LANDED" and bad["verified"]["is_hidden"]["ok"] is False
+        silent = FakeTP(_detail(), stuck={"is_hidden"})         # the read-back carries no is_hidden at all
+        with _wire(silent):
+            r = await lo_update_workout_verified("1001", is_hidden=True)
+        assert r["success"] is True and r["unverifiable"] == ["is_hidden"]
 
     @pytest.mark.asyncio
     async def test_run_tss_mismatch_gets_tech26_warning(self):

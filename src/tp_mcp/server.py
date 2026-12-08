@@ -1697,6 +1697,7 @@ _ATHLETE_PARAM = {
 # so both treat them like every other tool; handlers are merged into
 # _TOOL_HANDLERS right after it is created.
 from tp_mcp.tools.lo_baseline import register_lo_baseline  # noqa: E402
+from tp_mcp.tools.lo_hide import register_lo_hide  # noqa: E402
 from tp_mcp.tools.lo_capability import register_lo_capability  # noqa: E402
 from tp_mcp.tools.lo_review import register_lo_review  # noqa: E402
 from tp_mcp.tools.lo_sth import LO_STH_TOOLS, register_lo_sth  # noqa: E402
@@ -1763,6 +1764,7 @@ register_lo_race(TOOLS, _LO_HANDLERS)  # FORK 2026-11-02: 鐵人複盤 PROC-41g
 register_lo_plans(TOOLS, _LO_HANDLERS)  # FORK 2026-11-12: 訓練計劃建立／寫課／改課
 register_lo_plan_strength(TOOLS, _LO_HANDLERS)  # FORK 2026-11-18: 計劃裡的 Strength Builder 課
 register_lo_baseline(TOOLS, _LO_HANDLERS)  # FORK 2026-11-17: 建課前置——教練改後的量級與課型常態
+register_lo_hide(TOOLS, _LO_HANDLERS)  # FORK 2026-12-08: 排完整週後一次隱藏（教練在 TP 網頁公開）
 register_lo_verify_batch(TOOLS, _LO_HANDLERS)  # FORK 2026-11-22: 批次逐段驗收（閾值疑低估掃描）
 _ATHLETE_EXEMPT_TOOLS |= set(LO_STH_TOOLS) | set(LO_STH_EXT_TOOLS) | set(LO_STH_MORE_TOOLS)  # STH 用 tri_user_id，不吃 TP athlete
 _ATHLETE_EXEMPT_TOOLS.add("lo_weekly_check")  # takes its own `athletes` list

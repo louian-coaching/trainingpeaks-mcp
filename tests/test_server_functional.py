@@ -64,6 +64,7 @@ class TestListTools:
             "lo_get_workouts_summary",
             "lo_weekly_check",
             "lo_load_baseline",
+            "lo_hide_week",
             "lo_sweep_readbacks",
             "lo_version",
             "lo_update_threshold_verified",

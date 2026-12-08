@@ -102,6 +102,7 @@ class WorkoutSummary(BaseModel):
     compliance_duration_percent: float | None = Field(default=None, alias="complianceDurationPercent")
     compliance_distance_percent: float | None = Field(default=None, alias="complianceDistancePercent")
     description: str | None = None
+    is_hidden: bool | None = Field(default=None, alias="isHidden")   # FORK 2026-12-08: hidden from the athlete
 
     @property
     def date(self) -> date_type:

@@ -316,6 +316,7 @@ async def tp_get_workouts(
                     "tss_actual": w.tss_actual,
                     "compliance": _compliance(w, *prefs),
                     "description": w.description,
+                    "is_hidden": w.is_hidden,      # FORK 2026-12-08
                 }
                 for w in workouts
             ]
@@ -405,6 +406,7 @@ async def tp_get_workout(workout_id: str) -> dict[str, Any]:
                 "sport": workout.sport,
                 "workout_type": workout.workout_type,
                 "description": workout.description,
+                "is_hidden": raw_data.get("isHidden"),      # FORK 2026-12-08: hidden from the athlete
                 # v6 fields not exposed by the parser model.
                 "rpe": raw_data.get("rpe"),
                 "feeling": raw_data.get("feeling"),
