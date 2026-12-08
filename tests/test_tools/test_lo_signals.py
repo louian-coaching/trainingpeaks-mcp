@@ -31,9 +31,12 @@ DOCS = {
     "1": {"rpe": 6, "feeling": 3, "athleteComments": " 後段左膝有點痛 ", "coachComments": "配速放慢",
           "workoutComments": []},
     "2": {"rpe": None, "feeling": None, "athleteComments": None,
-          "workoutComments": [{"firstName": "Alice", "lastName": "W", "comment": "發燒沒練",
-                               "dateCreated": "2026-12-07T21:00:00"}]},
-    "3": {"rpe": None, "feeling": None, "athleteComments": "", "coachComments": "注意換氣", "workoutComments": []},
+          "workoutComments": [{"firstName": "Alice", "lastName": "W", "commenterName": "Alice W", "isCoach": False,
+                               "comment": "發燒沒練", "dateCreated": "2026-12-07T21:00:00"},
+                              {"commenterName": "Coach Lo", "isCoach": True, "comment": "好好休息",
+                               "dateCreated": "2026-12-07T22:00:00"}]},
+    "3": {"rpe": None, "feeling": None, "athleteComments": "", "coachComments": "注意換氣",
+          "workoutComments": [{"commenterName": "Coach Lo", "isCoach": True, "comment": "游得不錯"}]},   # coach only
     "4": {"rpe": 3, "feeling": None, "athleteComments": None, "workoutComments": None},
     "5": {"athleteComments": "不該被讀到"},
     "9": {"rpe": None, "feeling": None, "athleteComments": None, "workoutComments": []},
@@ -97,7 +100,8 @@ async def test_keeps_only_sessions_the_athlete_wrote_on(patched, tmp_path):
     first, missed, rpe_only = saved["sessions"]
     assert first["athlete_comment"] == "後段左膝有點痛" and first["rpe"] == 6 and first["coach_comment"] == "配速放慢"
     assert missed["type"] == "planned" and missed["thread"] == [
-        {"who": "Alice W", "when": "2026-12-07T21:00:00", "text": "發燒沒練"}]
+        {"who": "Alice W", "when": "2026-12-07T21:00:00", "text": "發燒沒練", "is_coach": False},
+        {"who": "Coach Lo", "when": "2026-12-07T22:00:00", "text": "好好休息", "is_coach": True}]
     assert rpe_only["rpe"] == 3 and rpe_only["athlete_comment"] is None and rpe_only["thread"] == []
     assert saved["metrics"] == [{"date": "2026-12-07", "hrv": 61.0, "sleep_hours": 6.5}]   # empty day dropped
     assert out["comments"] == {"Alice Wang": ["12-06 Run 長跑：後段左膝有點痛", "12-07 Bike 閾值間歇：發燒沒練"]}
@@ -151,8 +155,10 @@ async def test_bad_arguments_are_refused(kw):
 
 def test_thread_tolerates_unknown_shapes():
     assert _thread(None) == [] and _thread([{"photo": "x"}, 5, "  "]) == []
-    assert _thread(["直接是字串"]) == [{"who": None, "when": None, "text": "直接是字串"}]
-    assert _thread([{"text": "hi", "commenterPersonId": 42}]) == [{"who": "42", "when": None, "text": "hi"}]
+    assert _thread(["直接是字串"]) == [{"who": None, "when": None, "text": "直接是字串", "is_coach": None}]
+    assert _thread([{"text": "hi", "commenterPersonId": 42}]) == [
+        {"who": "42", "when": None, "text": "hi", "is_coach": None}]
+    assert _thread([{"comment": "x", "firstName": "A", "lastName": "B"}])[0]["who"] == "A B"
 
 
 def test_registered_read_only_and_takes_its_own_athletes():

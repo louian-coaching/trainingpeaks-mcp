@@ -35,7 +35,8 @@ logger = logging.getLogger(__name__)
 
 _MAX_SPAN_DAYS = 14          # a slip of the date must not open a whole season of workouts
 _TEXT_KEYS = ("comment", "comments", "text", "message", "body")
-_WHO_KEYS = ("commenterName", "firstName", "lastName", "name", "userName", "commenterPersonId", "personId")
+_WHO_KEYS = ("commenterName", "name", "userName")       # 12/08 實測：TP 回 commenterName＋firstName／lastName
+_WHO_ID_KEYS = ("commenterPersonId", "personId")
 _WHEN_KEYS = ("dateCreated", "createdDate", "commentDate", "timeStamp", "date")
 
 
@@ -45,12 +46,15 @@ def _now() -> float:
 
 
 def _thread(raw: Any) -> list[dict[str, Any]]:
-    """Chat-style workout comments → [{who, when, text}], whatever the item's key names are."""
+    """Chat-style workout comments → [{who, when, text, is_coach}], whatever the item's key names are.
+
+    ``is_coach`` is TP's own ``isCoach`` (None when the item does not say), so the ledger can tell
+    the athlete's words from the coach's replies."""
     out: list[dict[str, Any]] = []
     for item in raw or []:
         if isinstance(item, str):
             if item.strip():
-                out.append({"who": None, "when": None, "text": item.strip()})
+                out.append({"who": None, "when": None, "text": item.strip(), "is_coach": None})
             continue
         if not isinstance(item, dict):
             continue
@@ -58,10 +62,13 @@ def _thread(raw: Any) -> list[dict[str, Any]]:
                      if isinstance(item.get(k), str) and item[k].strip()), "")
         if not text:
             continue
-        who = " ".join(str(item[k]) for k in _WHO_KEYS[:5] if item.get(k)) or next(
-            (str(item[k]) for k in _WHO_KEYS[5:] if item.get(k) is not None), None)
+        who = (next((str(item[k]) for k in _WHO_KEYS if item.get(k)), None)
+               or " ".join(str(item[k]) for k in ("firstName", "lastName") if item.get(k))
+               or next((str(item[k]) for k in _WHO_ID_KEYS if item.get(k) is not None), None))
         when = next((str(item[k]) for k in _WHEN_KEYS if item.get(k)), None)
-        out.append({"who": who or None, "when": when, "text": text})
+        coach = item.get("isCoach")
+        out.append({"who": who or None, "when": when, "text": text,
+                    "is_coach": coach if isinstance(coach, bool) else None})
     return out
 
 
@@ -70,7 +77,8 @@ def _signal(row: dict[str, Any], raw: dict[str, Any]) -> dict[str, Any] | None:
     athlete_comment = (raw.get("athleteComments") or "").strip() if isinstance(raw.get("athleteComments"), str) else ""
     thread = _thread(raw.get("workoutComments"))
     rpe, feeling = raw.get("rpe"), raw.get("feeling")
-    if rpe is None and feeling is None and not athlete_comment and not thread:
+    said = [t for t in thread if t["is_coach"] is not True]          # a coach-only thread is not the athlete speaking
+    if rpe is None and feeling is None and not athlete_comment and not said:
         return None
     coach = raw.get("coachComments")
     return {"id": str(row.get("id")), "date": row.get("date"), "sport": row.get("sport"), "title": row.get("title"),
@@ -123,7 +131,11 @@ async def _one(requested: str, *, start: str, end: str, today: str, want_metrics
     finally:
         athlete_override.reset(token)
 
-    said = [s for s in sessions if s["athlete_comment"] or s["thread"]]
+    def _words(s: dict[str, Any]) -> str:
+        own = [t["text"] for t in s["thread"] if t["is_coach"] is not True]
+        return s["athlete_comment"] or (own[-1] if own else "")
+
+    said = [s for s in sessions if _words(s)]
     row: dict[str, Any] = {"athlete": requested, **ident, "level": "ok", "checked": len(rows),
                            "with_signal": len(sessions), "with_comment": len(said), "metrics_days": len(daily),
                            "flags": list(errors)}
@@ -131,7 +143,7 @@ async def _one(requested: str, *, start: str, end: str, today: str, want_metrics
         row["flags"].insert(0, f"身分待確認：解析到 {ident.get('athlete_name')}")
         row["level"] = "error"
     row["comments"] = [f"{s['date'][5:]} {s['sport']} {s['title']}："
-                       + (s["athlete_comment"] or s["thread"][-1]["text"])[:120] for s in said]
+                       + _words(s)[:120] for s in said]
     if save_dir is not None:
         try:
             save_dir.mkdir(parents=True, exist_ok=True)
