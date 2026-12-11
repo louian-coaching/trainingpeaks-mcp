@@ -391,9 +391,12 @@ def _compact_change(ch: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def log_coach_edits(diff: dict[str, Any], athlete: str, window: tuple[str, str]) -> list[str]:
+def log_coach_edits(diff: dict[str, Any], athlete: str, window: tuple[str, str],
+                    extra: dict[str, Any] | None = None) -> list[str]:
     """Append one record per added/deleted/changed workout; returns new edit ids.
-    Idempotent: the same change on the same workout is never logged twice."""
+    Idempotent: the same change on the same workout is never logged twice.
+    `extra` (2026-12-11, lo_sth_diff_week) is merged into every record and is not
+    part of the fingerprint — e.g. {"platform": "STH", "load_unit": "STL"}."""
     d = learning_dir()
     if d is None:
         return []
@@ -424,7 +427,7 @@ def log_coach_edits(diff: dict[str, Any], athlete: str, window: tuple[str, str])
             eid = f"E{now[:10].replace('-', '')}-{fp[:6]}"
             records.append({"edit_id": eid, "logged_at": now, "athlete": athlete, "window": list(window),
                             "date": item.get("date"), "sport": item.get("sport"), "title": item.get("title"),
-                            **payload, "fingerprint": fp, "reasons": [], "note": None})
+                            **payload, "fingerprint": fp, "reasons": [], "note": None, **(extra or {})})
             new_ids.append(eid)
     if records:
         with path.open("a", encoding="utf-8") as fh:

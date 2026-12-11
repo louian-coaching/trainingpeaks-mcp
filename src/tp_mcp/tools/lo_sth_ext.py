@@ -717,17 +717,72 @@ def week_stl(wk: dict[str, Any]) -> dict[str, int]:
     return by
 
 
+# ---------------------------------------------------------------------------
+# FORK 2026-12-11：StrongTri 的教練改課也進改課帳（PROC-86 的 STH 版）。
+# TP 那邊 lo_diff_week 從 10/03 起就會把教練改課寫進 coach_edits.jsonl，STH 這邊
+# 一直只回報、不記帳，所以 STH 選手的教練修正單（coach_prior.py）是空的。
+# 這裡把 diff 的 rows 轉成 log_coach_edits 吃的格式；負荷用 plannedSTL，寫在
+# tss_planned 欄（看的是改前改後的比例，單位不影響），紀錄另標 platform=STH。
+#   - 新加的課（no_snapshot）：這個區間要有別的快照（＝這一週是我們建的或 prep 過）才記，
+#     否則分不出是教練新加、還是本來就沒有快照。
+#   - 刪掉的課：只記今天以後的。過去的課從週課表消失，也可能是平台在完成後移走，分不出來。
+# 這是旁路：寫帳失敗不影響 diff 的回傳。
+# ---------------------------------------------------------------------------
+_EDIT_SPORT = {"CYCLE": "Bike", "RIDE": "Bike", "RUN": "Run", "SWIM": "Swim", "STRENGTH": "Strength"}
+
+
+def _edit_sport(v: Any) -> str:
+    return _EDIT_SPORT.get(str(v or "").upper(), str(v or "Other"))
+
+
+def sth_edit_items(rows: list[dict[str, Any]], sports: dict[Any, Any], covered: bool,
+                   today: str | None = None) -> dict[str, list[dict[str, Any]]]:
+    today = today or dt.date.today().isoformat()
+    out: dict[str, list[dict[str, Any]]] = {"added": [], "deleted": [], "changed": []}
+    for r in rows:
+        base = {"id": str(r.get("id")), "date": r.get("date"), "title": r.get("title"),
+                "sport": _edit_sport(sports.get(r.get("id")) or r.get("sport"))}
+        if r["status"] == "no_snapshot":
+            if covered:
+                out["added"].append({**base, "tss_planned": r.get("plannedSTL")})
+        elif r["status"] == "deleted":
+            if (r.get("date") or "") >= today:
+                out["deleted"].append(base)
+        elif r["status"] == "changed":
+            src, ch = r.get("changes") or {}, {}
+            if src.get("moved"):
+                ch["date"] = {"from": src["moved"][0], "to": src["moved"][1]}
+            if src.get("stl"):
+                ch["tss_planned"] = {"from": src["stl"][0], "to": src["stl"][1]}
+            if src.get("durationSeconds") and all(isinstance(x, (int, float)) for x in src["durationSeconds"]):
+                ch["duration_planned"] = {"from": round(src["durationSeconds"][0] / 3600, 4),
+                                          "to": round(src["durationSeconds"][1] / 3600, 4)}
+            if src.get("title"):
+                ch["title"] = src["title"]
+            if src.get("summary"):
+                ch["body"] = src["summary"]
+            if src.get("trainingAdvice"):
+                ch["explanation"] = src["trainingAdvice"]
+            if "structure" in src:
+                ch["structure"] = True
+            if ch:
+                out["changed"].append({**base, "changes": ch})
+    return out
+
+
 async def lo_sth_diff_week(tri_user_id: str, date_from: str, date_to: str, accept: bool = False,
                            save_to: str | None = None, client_factory=_default_factory,
                            band: list[int] | None = None, band_sports: list[str] | None = None) -> dict[str, Any]:
     snaps = snapshots_in_range(tri_user_id, date_from, date_to)
     rows, seen = [], set()
+    sports: dict[Any, Any] = {cid: (s.get("classes_json") or {}).get("sportType") for cid, s in snaps.items()}
     fix_dir = Path(os.path.expanduser(save_to)).parent if save_to else None
     async with client_factory() as cli:
         wk = await cli.call("get_week_schedule", {"tri_user_id": tri_user_id, "date_from": date_from, "date_to": date_to})
         for date, w in iter_week(wk):
             cid = w.get("classScheduleId")
             seen.add(cid)
+            sports[cid] = w.get("sportType")
             snap = load_snapshot(tri_user_id, cid)
             if snap is None:
                 # 優化 5：教練新加的課直接附內容，不必另外抓
@@ -815,6 +870,19 @@ async def lo_sth_diff_week(tri_user_id: str, date_from: str, date_to: str, accep
                     "lo_sth_update_verified(text=…) 改；integrity 有 fix_file＝平台欄位自相矛盾（多半是時長顯示錯），"
                     "用 lo_sth_update_verified(classes_json_file=fix_file, duration_min=fix_duration_min) 修（屬改教練的課，先問）；"
                     "都處理完 accept=true 收快照")}
+    # 2026/12/11：教練改課進改課帳（見 sth_edit_items 上方說明）
+    try:
+        from tp_mcp.tools.lo_sync import log_coach_edits
+        items = sth_edit_items(rows, sports, covered=bool(snaps))
+        if items["added"] or items["deleted"] or items["changed"]:
+            ids = log_coach_edits(items, str(tri_user_id), (date_from, date_to),
+                                  extra={"platform": "STH", "load_unit": "STL"})
+            if ids:
+                out["edit_log_ids"] = ids
+                out["edit_log_next"] = ("教練改課已記進 coach_edits.jsonl（原因空白）。照 PROC-86 用選單問教練為什麼改，"
+                                        "再用 tp-ai-layer/tools/learning.py edits tag 標原因。")
+    except Exception as e:  # noqa: BLE001 — 旁路，寫帳失敗不影響 diff
+        out["learning_log_warning"] = str(e)
     if save_to:
         out["saved_to"] = _dump(save_to, {**out, "rows": rows})
     return out

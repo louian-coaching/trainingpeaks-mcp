@@ -463,3 +463,55 @@ def test_swim_rotation_check_flags_repeat_and_not_rotated():
     out2 = lo_sth.swim_rotation_check(prev2, this2, {"2026-09-22", "2026-09-24", "2026-09-26"})
     assert [w["code"] for w in out2["warnings"]] == ["SWIM_TYPE_NOT_ROTATED"]
     assert lo_sth.swim_family("賽道試游") is None and lo_sth.swim_family("CSS 測驗課") == "test"
+
+
+
+# ---------- 2026/12/11：教練改課進改課帳 ----------
+def _edits(d):
+    f = d / "coach_edits.jsonl"
+    return [json.loads(x) for x in f.read_text(encoding="utf-8").splitlines()] if f.exists() else []
+
+
+def test_diff_week_logs_coach_edits(tmp_path, monkeypatch):
+    learn = tmp_path / "learn"
+    monkeypatch.setenv("TP_LO_LEARNING_DIR", str(learn))
+    f = Fake()
+    a = f.add("2036-10-08", bike_cj())
+    b = f.add("2036-10-09", bike_cj())
+    for cid in (a, b):
+        ext.save_snapshot("T1", cid, copy.deepcopy(f.store[cid]["cj"]), f.store[cid]["date"], "v1", "節奏騎")
+    # 教練：a 改負荷與時長、b 移日期、另外新加一堂、刪掉一堂未來的課
+    f.store[a]["cj"].update({"stl": 60, "durationSeconds": 3000})
+    f.store[a]["cj"]["stages"][1]["sections"][0]["targetSeconds"] = 900
+    f.store[a]["ver"] = 2
+    f.store[b]["date"] = "2036-10-10"
+    new_cj = bike_cj(); new_cj["sportType"] = "RUN"; new_cj["title"] = "有氧跑"
+    c = f.add("2036-10-11", new_cj)
+    ext.save_snapshot("T1", 98765, bike_cj(), "2036-10-06", "v1", "被刪的")
+    out = run(ext.lo_sth_diff_week("T1", "2036-10-05", "2036-10-11", client_factory=lambda: f))
+    rows = _edits(learn)
+    assert len(out["edit_log_ids"]) == 4 == len(rows)
+    by = {r["workout_id"]: r for r in rows}
+    ra = by[str(a)]
+    assert ra["kind"] == "changed" and ra["sport"] == "Bike" and ra["athlete"] == "T1" and ra["platform"] == "STH"
+    assert ra["changes"]["tss_planned"] == {"from": 0, "to": 60} and ra["changes"]["structure"] is True
+    assert ra["changes"]["duration_planned"]["to"] == round(3000 / 3600, 4)
+    assert by[str(b)]["changes"]["date"] == {"from": "2036-10-09", "to": "2036-10-10"}
+    assert by[str(c)]["kind"] == "added" and by[str(c)]["sport"] == "Run"
+    assert by["98765"]["kind"] == "deleted"
+    # 再跑一次不重記
+    again = run(ext.lo_sth_diff_week("T1", "2036-10-05", "2036-10-11", client_factory=lambda: f))
+    assert "edit_log_ids" not in again and len(_edits(learn)) == 4
+
+
+def test_diff_week_does_not_log_without_snapshot_coverage_or_past_delete(tmp_path, monkeypatch):
+    learn = tmp_path / "learn"
+    monkeypatch.setenv("TP_LO_LEARNING_DIR", str(learn))
+    f = Fake()
+    f.add("2026-10-08", bike_cj())                       # 區間內沒有任何快照 → 新課不記
+    out = run(ext.lo_sth_diff_week("T1", "2026-10-05", "2026-10-11", client_factory=lambda: f))
+    assert len(out["new"]) == 1 and "edit_log_ids" not in out and _edits(learn) == []
+    ext.save_snapshot("T1", 98765, bike_cj(), "2026-10-06", "v1", "過去被刪的")   # 過去的刪除 → 不記
+    out = run(ext.lo_sth_diff_week("T1", "2026-10-05", "2026-10-11", client_factory=lambda: f))
+    kinds = [r["kind"] for r in _edits(learn)]
+    assert "deleted" not in kinds and [d["id"] for d in out["deleted"]] == [98765]
