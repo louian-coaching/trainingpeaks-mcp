@@ -351,3 +351,18 @@ async def test_lo_weekly_check_new_arguments(tmp_path):
     saved = json.loads((tmp_path / "Alice.json").read_text(encoding="utf-8"))
     assert saved["check"]["target_diff"] == {"baseline": None} and "baseline_week" in saved
     assert "教練改" in out["table"].splitlines()[0]
+
+
+@pytest.mark.asyncio
+async def test_week_type_alias_and_recheck_mode(patched, tmp_path):
+    """12/14 週檢優化⑥⑦: card aliases (taper) are accepted; baseline_dir reports only changes."""
+    first = tmp_path / "first"
+    out = await lo_weekly_check(["Alice"], "2026-09-28", "2026-10-03", "2026-10-05", "2026-10-11",
+                                today="2026-10-03", save_dir=str(first), week_types={"Alice": "taper"},
+                                target_diff=False)
+    assert "isError" not in out and "減量" in out["table"]
+    again = await lo_weekly_check(["Alice"], "2026-09-28", "2026-10-03", "2026-10-05", "2026-10-11",
+                                  today="2026-10-03", save_dir=str(tmp_path / "second"),
+                                  baseline_dir=str(first), target_diff=False)
+    # nothing changed between the two reads → no row, empty report
+    assert again["recheck_report"] == {} and again["count"] == 0

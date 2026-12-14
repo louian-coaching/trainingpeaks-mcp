@@ -913,8 +913,13 @@ async def lo_sth_verify_intervals(tri_user_id: str, activity_id: str, class_sche
 # ---------------------------------------------------------------------------
 async def lo_sth_prep_weeks(tri_user_ids: list[str], week_start: str, save_root: str, history_days: int = 7,
                             template_days: int = 7, intervals: bool = False, concurrency: int = 2,
-                            time_budget_s: float = 55.0, client_factory=_default_factory) -> dict[str, Any]:
+                            time_budget_s: float = 55.0, client_factory=_default_factory,
+                            rotation_weeks: int = 0) -> dict[str, Any]:
     """``lo_sth_prep_week`` for several athletes in one call (週檢 / batch prep).
+
+    2026/12/14 週檢優化②: ``rotation_weeks`` > 0 also writes ``<dir>/hist.json`` = the week
+    being prepared + N−1 weeks back in validate_week shape (one extra read per athlete),
+    for ``variant_ladder.py --batch``. A failed read marks ``rotation`` = 輪替未查, never the row.
 
     2026/11/17: five single calls fired together and three of them outlived the 80 s
     bridge timeout. Here two run at a time and nobody is started once ``time_budget_s``
@@ -945,7 +950,24 @@ async def lo_sth_prep_weeks(tri_user_ids: list[str], week_start: str, save_root:
                 return {"tri_user_id": uid, "isError": True,
                         "message": str((r or {}).get("message") or (r or {}).get("error_code") or r)[:300]}
             sm = r.get("summary") or {}
+            rot = None
+            if rotation_weeks > 0:
+                import datetime as _dt
+
+                from tp_mcp.tools.lo_sth_more import lo_sth_get_week_for_validate
+
+                ws = _dt.date.fromisoformat(week_start)
+                d_from = (ws - _dt.timedelta(days=7 * (int(rotation_weeks) - 1))).isoformat()
+                d_to = (ws + _dt.timedelta(days=6)).isoformat()
+                try:
+                    h = await lo_sth_get_week_for_validate(uid, d_from, d_to, str(root / uid[:8] / "hist.json"),
+                                                           client_factory=client_factory)
+                    rot = ("輪替未查：" + str(h.get("message"))[:120]) if (not isinstance(h, dict) or h.get("isError")) \
+                        else str(root / uid[:8] / "hist.json")
+                except Exception as e:  # noqa: BLE001
+                    rot = f"輪替未查：{type(e).__name__}: {e}"[:160]
             return {"tri_user_id": uid, "digest_file": r.get("digest_file"),
+                    **({"rotation": rot} if rot else {}),
                     "planned_past": sm.get("planned_past"), "done": sm.get("done"),
                     "missed": sm.get("missed") or [], "unplanned": sm.get("unplanned") or [],
                     "last_swim": sm.get("last_swim"), "red_flags": sm.get("red_flags") or [],
@@ -990,7 +1012,9 @@ def register_lo_sth_ext(tools: list[Any], handlers: dict[str, Any]) -> None:
             "history_days": {"type": "integer", "default": 7}, "template_days": {"type": "integer", "default": 7},
             "intervals": {"type": "boolean", "default": False},
             "concurrency": {"type": "integer", "default": 2, "description": "上限 3"},
-            "time_budget_s": {"type": "number", "default": 55}},
+            "time_budget_s": {"type": "number", "default": 55},
+            "rotation_weeks": {"type": "integer", "default": 0, "description": (
+                "12/14 ②：>0 時每人另存 hist.json（目標週＋往回 N−1 週，validate 形狀），給 variant_ladder.py --batch；週檢用 4")}},
             "required": ["tri_user_ids", "week_start", "save_root"]}))
     tools.append(Tool(name="lo_sth_update_verified", description=(
         "StrongTri 改課一步（10/02 提速 B）：`text`（summary／trainingAdvice／title）走 preview→token→patch→讀回逐字比對、確認結構沒動；"
@@ -1046,7 +1070,8 @@ def register_lo_sth_ext(tools: list[Any], handlers: dict[str, Any]) -> None:
     async def _h_preps(a): return await lo_sth_prep_weeks(list(a.get("tri_user_ids") or []), a["week_start"], a["save_root"],
                                                           int(a.get("history_days", 7)), int(a.get("template_days", 7)),
                                                           bool(a.get("intervals", False)), int(a.get("concurrency", 2)),
-                                                          float(a.get("time_budget_s", 55)))
+                                                          float(a.get("time_budget_s", 55)),
+                                                          rotation_weeks=int(a.get("rotation_weeks", 0)))
     handlers.update({"lo_sth_prep_weeks": _h_preps})
     handlers.update({"lo_sth_prep_week": _h_prep, "lo_sth_update_verified": _h_upd, "lo_sth_diff_week": _h_diff,
                      "lo_sth_verify_intervals": _h_iv})
