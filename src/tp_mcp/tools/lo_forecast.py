@@ -270,6 +270,23 @@ def _line(days: list[dict[str, Any]]) -> str:
     return "｜".join(parts)
 
 
+BRIEF_DAY_KEYS = ("date", "weekday", "confidence", "temp_c", "dew_max_c", "wbgt_max_c", "heat_level",
+                  "rain_prob_max", "gust_max_kmh", "flags", "description_ok")
+
+
+def brief_day(d: dict[str, Any]) -> dict[str, Any]:
+    """FORK 2026/12/15（量兩位）：自動排課只用得到每天一行——完整版一位約 12 KB。
+
+    留日期、信心、氣溫、露點、WBGT、降雨機率、陣風、旗標；命中的那幾天才帶涼窗。actions（決策表全文）
+    不帶，要看就帶 save_to 讀檔或 brief=false。
+    """
+    out = {k: d.get(k) for k in BRIEF_DAY_KEYS}
+    if d.get("hit") and d.get("best_window"):
+        w = d["best_window"]
+        out["best_window"] = f"{w.get('from')}~{w.get('to')}" if w.get("to") is not None else w.get("from")
+    return out
+
+
 async def lo_weather_forecast(
     athletes: list[str] | None = None,
     lat: float | None = None,
@@ -277,6 +294,8 @@ async def lo_weather_forecast(
     place: str | None = None,
     start: str | None = None,
     days: int = 7,
+    brief: bool = False,
+    save_to: str | None = None,
     today: dt.date | None = None,
     fetcher: Any = None,
     locations: dict[str, dict[str, Any]] | None = None,
@@ -360,7 +379,7 @@ async def lo_weather_forecast(
             "hit_days": [d["date"] for d in sel if d["hit"]],
             "line": _line(sel), "days": sel,
         })
-    return {
+    res: dict[str, Any] = {
         "success": True, "today": today.isoformat(), "start": first.isoformat(),
         "locations": out_locs,
         **({"unresolved": unresolved,
@@ -370,6 +389,27 @@ async def lo_weather_forecast(
                  "不寫說明段（description_ok=false），週檢再查。WBGT 為陰影估值，strong_sun 時實際高 2~3°C。"
                  "決策表正本＝method/9 §9.7。"),
     }
+    saved: dict[str, Any] = {}
+    if save_to:
+        # 完整版存檔（actions 決策表在這裡），回傳照 brief 決定
+        try:
+            path = Path(save_to)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(res, ensure_ascii=False, indent=1), "utf-8")
+            saved = {"saved_to": str(path)}
+        except OSError as e:
+            saved = {"save_error": f"{type(e).__name__}: {e}"}
+    if brief:
+        res = {
+            "success": True, "brief": True, "today": res["today"], "start": res["start"],
+            "locations": [{"place": loc["place"], "athletes": loc["athletes"], "hit_days": loc["hit_days"],
+                           "line": loc["line"], "days": [brief_day(d) for d in loc["days"]]}
+                          for loc in out_locs],
+            **({"unresolved": unresolved} if unresolved else {}),
+            "note": "精簡版：不含 actions 決策表與逐日細項；命中的日子要看建議就帶 save_to 讀檔或 brief=false。"
+                    "confidence 低的日子不寫進說明段。",
+        }
+    return {**res, **saved}
 
 
 def register_lo_forecast(tools: list[Any], handlers: dict[str, Any]) -> None:
@@ -395,6 +435,13 @@ def register_lo_forecast(tools: list[Any], handlers: dict[str, Any]) -> None:
                 "place": {"type": "string", "description": "Place name (geocoded) when no athlete/lat-lon."},
                 "start": {"type": "string", "description": "YYYY-MM-DD first day to report (≤9 days ahead)."},
                 "days": {"type": "integer", "default": 7},
+                "brief": {"type": "boolean", "default": False,
+                          "description": "FORK 2026/12/15: one compact row per day (temp, dew, WBGT, rain, "
+                                         "gust, flags, confidence) plus the summary line; no actions table. "
+                                         "~1 KB per location instead of ~12 KB."},
+                "save_to": {"type": "string",
+                            "description": "Absolute path ON THE MACHINE RUNNING THIS SERVER: writes the full "
+                                           "result there (actions included). Combine with brief=true."},
             },
         },
     ))
@@ -403,6 +450,7 @@ def register_lo_forecast(tools: list[Any], handlers: dict[str, Any]) -> None:
         return await lo_weather_forecast(
             athletes=list(args.get("athletes") or []) or None, lat=args.get("lat"), lon=args.get("lon"),
             place=args.get("place"), start=args.get("start"), days=int(args.get("days", 7)),
+            brief=bool(args.get("brief", False)), save_to=args.get("save_to"),
         )
 
     handlers["lo_weather_forecast"] = _h

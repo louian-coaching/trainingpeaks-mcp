@@ -177,3 +177,36 @@ async def test_air_quality_failure_is_optional():
         return _FC
     r = await lo_weather_forecast(lat=25.0, lon=121.0, start="2026-10-26", days=1, today=TODAY, fetcher=no_air)
     assert r["success"] and r["locations"][0]["aqi_available"] is False
+
+
+@pytest.mark.asyncio
+async def test_brief_keeps_line_drops_actions_and_saves_full(tmp_path):
+    """FORK 2026/12/15：brief=True 每天一列、不帶 actions；save_to 存完整版。"""
+    import json
+
+    kw = dict(athletes=["eric-kao"], start="2026-10-26", days=3, today=TODAY, fetcher=_fetch, locations=_LOCS)
+    full = await lo_weather_forecast(**kw)
+    out = tmp_path / "wx" / "forecast.json"
+    res = await lo_weather_forecast(brief=True, save_to=str(out), **kw)
+    loc = res["locations"][0]
+    assert res["success"] and res["brief"] is True and res["saved_to"] == str(out)
+    assert loc["line"] == full["locations"][0]["line"] and loc["hit_days"] == full["locations"][0]["hit_days"]
+    d = loc["days"][0]
+    assert "actions" not in d and "lead_days" not in d
+    assert d["wbgt_max_c"] == full["locations"][0]["days"][0]["wbgt_max_c"] and d["flags"]
+    assert isinstance(d["best_window"], str) and "~" in d["best_window"]
+    saved = json.loads(out.read_text("utf-8"))
+    assert "actions" in saved["locations"][0]["days"][0] and "brief" not in saved
+    slim = {k: v for k, v in res.items() if k != "saved_to"}       # 路徑長度不算在內
+    assert len(json.dumps(slim, ensure_ascii=False)) < 0.6 * len(json.dumps(full, ensure_ascii=False))
+    assert "brief" not in full and "saved_to" not in full          # 預設行為不變
+
+
+@pytest.mark.asyncio
+async def test_save_to_failure_is_reported_not_raised(tmp_path):
+    blocker = tmp_path / "file"
+    blocker.write_text("x", "utf-8")
+    res = await lo_weather_forecast(athletes=["eric-kao"], start="2026-10-26", days=1, brief=True,
+                                    save_to=str(blocker / "sub" / "f.json"),
+                                    today=TODAY, fetcher=_fetch, locations=_LOCS)
+    assert res["success"] and "save_error" in res and "saved_to" not in res

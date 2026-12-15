@@ -452,3 +452,57 @@ async def test_create_zones_speed_from_pace():
     put_body = mi.put.call_args[1]["json"] if mi.put.call_args[1] else mi.put.call_args[0][1]
     new = next(g for g in put_body if g["workoutTypeId"] == 3)
     assert new["calculationMethod"] == 2 and len(new["zones"]) == 7
+
+
+@pytest.mark.asyncio
+async def test_get_settings_brief_identity_and_thresholds():
+    """FORK 2026/12/15：brief=True 只回身分與閾值，不帶區間明細與聯絡欄位。"""
+    settings = {
+        "athleteId": 123, "fullName": "Chung Pin Tseng", "birthday": "1982-12-09T00:00:00", "gender": "m",
+        "country": "TW", "timeZone": "Asia/Taipei", "coachedBy": 1608622, "email": "someone@example.com",
+        "powerZones": [{"workoutTypeId": 0, "threshold": 240, "zones": [{"label": "1", "minimum": 0, "maximum": 134}]},
+                       {"workoutTypeId": 2, "threshold": 240}, {"workoutTypeId": 3, "threshold": 280}],
+        "speedZones": [{"workoutTypeId": 0, "threshold": 3.558718861209964},
+                       {"workoutTypeId": 1, "threshold": 0.8333333333333334},
+                       {"workoutTypeId": 3, "threshold": 3.9682539682539684}],
+        "heartRateZones": [{"workoutTypeId": 0, "threshold": 168, "maximumHeartRate": 185, "restingHeartRate": 45},
+                           {"workoutTypeId": 3, "threshold": 176, "maximumHeartRate": 0}],
+    }
+    p, _ = _client(settings)
+    try:
+        res = await tp_get_athlete_settings(brief=True)
+        full = await tp_get_athlete_settings()
+    finally:
+        p.stop()
+    assert res["brief"] is True and "settings" not in res
+    assert res["name"] == "Chung Pin Tseng" and res["birthday"] == "1982-12-09" and res["athlete_id"] == 123
+    assert res["country"] == "TW" and res["coached_by"] == 1608622
+    t = res["thresholds"]
+    assert t["bike_ftp"] == 240 and t["bike_ftp_source"] == "bike" and "generic_ftp" not in t
+    assert t["run_ftp"] == 280 and t["run_pace_per_km"] == "4:12" and t["swim_css_per_100m"] == "2:00"
+    assert t["lthr"] == {"generic": 168, "run": 176} and t["max_hr"] == 185 and t["resting_hr"] == 45
+    assert "example.com" not in str(res) and "zones" not in str(res)
+    assert full["settings"]["email"] == "someone@example.com"      # 預設仍回完整設定
+
+
+@pytest.mark.asyncio
+async def test_get_settings_brief_generic_fallbacks():
+    """只有通用組時：騎 FTP 與跑閾配速退回通用組並標來源；通用與專項不同時兩個都列。"""
+    p, _ = _client({"athleteId": 9, "firstName": "A", "lastName": "B",
+                    "powerZones": [{"workoutTypeId": 0, "threshold": 230}],
+                    "speedZones": [{"workoutTypeId": 0, "threshold": 3.7037037}]})
+    try:
+        res = await tp_get_athlete_settings(brief=True)
+    finally:
+        p.stop()
+    t = res["thresholds"]
+    assert res["name"] == "A B" and res["birthday"] is None
+    assert t["bike_ftp"] == 230 and t["bike_ftp_source"] == "generic"
+    assert t["run_pace_per_km"] == "4:30" and t["run_pace_source"] == "generic" and "lthr" not in t
+    p, _ = _client({"athleteId": 9, "powerZones": [{"workoutTypeId": 0, "threshold": 230},
+                                                    {"workoutTypeId": 2, "threshold": 200}]})
+    try:
+        res = await tp_get_athlete_settings(brief=True)
+    finally:
+        p.stop()
+    assert res["thresholds"]["bike_ftp"] == 200 and res["thresholds"]["generic_ftp"] == 230

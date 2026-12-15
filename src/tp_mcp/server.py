@@ -787,9 +787,14 @@ TOOLS = [
         description=(
             "Get athlete account settings and profile fields (athlete type, linked coach, preferences, units). To "
             "change training values use lo_update_threshold_verified (FTP / pace / LTHR / resting & max HR, "
-            "verified); pool length: lo_set_pool_length; roster-wide sanity check: lo_settings_audit."
+            "verified); pool length: lo_set_pool_length; roster-wide sanity check: lo_settings_audit. "
+            "brief=true returns only name / birthday / country / coach and the thresholds (bike FTP, run power, "
+            "run pace, CSS, LTHR) — about 0.5 KB instead of ~10 KB; use it for identity checks before building."
         ),
-        input_schema={"type": "object", "properties": {}, "required": []},
+        input_schema={"type": "object", "properties": {
+            "brief": {"type": "boolean", "default": False,
+                      "description": "FORK: identity + thresholds only (no zone tables, no contact fields)."},
+        }, "required": []},
     ),
     Tool(
         name="tp_update_ftp",
@@ -2333,7 +2338,7 @@ async def _h_apply_training_plan(args):
 
 # --- Athlete Settings ---
 @_handler("tp_get_athlete_settings")
-async def _h_get_settings(args): return await tp_get_athlete_settings()
+async def _h_get_settings(args): return await tp_get_athlete_settings(brief=bool(args.get("brief", False)))
 
 @_handler("tp_update_ftp")
 async def _h_update_ftp(args):

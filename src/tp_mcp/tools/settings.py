@@ -100,11 +100,75 @@ def _parse_pace_to_ms(pace_str: str, is_swim: bool = False) -> float:
     return metres / total_seconds
 
 
-async def tp_get_athlete_settings() -> dict[str, Any]:
+def _fmt_pace(seconds: float) -> str:
+    sec = int(seconds + 0.5)
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+def brief_settings(data: dict[str, Any]) -> dict[str, Any]:
+    """FORK 2026/12/15（量兩位）：身分核對與閾值只需要十來個欄位，完整設定一位約 10 KB。
+
+    只留姓名、生日、性別、國別、時區、教練，以及各項閾值（騎 FTP、跑功率、跑閾配速、CSS、各組 LTHR）。
+    不含 email、電話、地址與各區間明細；要那些用 brief=false。
+    """
+    def group(groups: Any, wtid: int) -> dict[str, Any] | None:
+        for g in groups or []:
+            if isinstance(g, dict) and g.get("workoutTypeId") == wtid:
+                return g
+        return None
+
+    def thr(groups: Any, wtid: int) -> float | None:
+        g = group(groups, wtid)
+        v = g.get("threshold") if g else None
+        return float(v) if v else None
+
+    power, speed, hr = data.get("powerZones"), data.get("speedZones"), data.get("heartRateZones")
+    th: dict[str, Any] = {}
+    bike, generic = thr(power, 2), thr(power, 0)
+    if bike or generic:
+        th["bike_ftp"] = bike or generic
+        th["bike_ftp_source"] = "bike" if bike else "generic"
+    if generic and bike and generic != bike:
+        th["generic_ftp"] = generic
+    if thr(power, 3):
+        th["run_ftp"] = thr(power, 3)
+    run_v = thr(speed, 3) or thr(speed, 0)
+    if run_v:
+        th["run_pace_per_km"] = _fmt_pace(1000.0 / run_v)
+        th["run_pace_source"] = "run" if thr(speed, 3) else "generic"
+    if thr(speed, 1):
+        th["swim_css_per_100m"] = _fmt_pace(100.0 / thr(speed, 1))
+    names = {0: "generic", 1: "swim", 2: "bike", 3: "run"}
+    lthr = {names.get(g.get("workoutTypeId"), str(g.get("workoutTypeId"))): g.get("threshold")
+            for g in hr or [] if isinstance(g, dict) and g.get("threshold")}
+    if lthr:
+        th["lthr"] = lthr
+    g0 = group(hr, 0) or {}
+    if g0.get("maximumHeartRate"):
+        th["max_hr"] = g0["maximumHeartRate"]
+    if g0.get("restingHeartRate"):
+        th["resting_hr"] = g0["restingHeartRate"]
+    return {
+        "brief": True,
+        "athlete_id": data.get("athleteId"),
+        "name": data.get("fullName") or " ".join(x for x in (data.get("firstName"), data.get("lastName")) if x),
+        "birthday": (data.get("birthday") or "")[:10] or None,
+        "gender": data.get("gender"),
+        "country": data.get("country"),
+        "time_zone": data.get("timeZone"),
+        "coached_by": data.get("coachedBy"),
+        "thresholds": th,
+        "note": "精簡版：身分核對與閾值用；區間明細與其他欄位帶 brief=false。",
+    }
+
+
+async def tp_get_athlete_settings(brief: bool = False) -> dict[str, Any]:
     """Get athlete settings including FTP, thresholds, zones, and profile.
 
+    ``brief=True`` returns only identity fields and thresholds (see ``brief_settings``).
+
     Returns:
-        Dict with all athlete settings.
+        Dict with all athlete settings, or the brief dict.
     """
     async with TPClient() as client:
         athlete_id = await client.ensure_athlete_id()
@@ -132,6 +196,8 @@ async def tp_get_athlete_settings() -> dict[str, Any]:
                 "message": "No settings data returned.",
             }
 
+        if brief:
+            return brief_settings(response.data)
         return {"settings": response.data}
 
 
