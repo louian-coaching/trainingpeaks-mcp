@@ -448,13 +448,19 @@ def log_coach_edits(diff: dict[str, Any], athlete: str, window: tuple[str, str],
 
 
 def swim_mismatches(rows: list[dict[str, Any]], th: dict[str, Any]) -> list[dict[str, Any]]:
-    """Swims whose body metres disagree with TP's distance field by ≥50 m, each with a ready ``fix``."""
+    """Swims whose body metres disagree with TP's distance field by ≥50 m, each with a ready ``fix``.
+
+    Test swims (CSS測驗 …) are skipped: the rest between the two timed efforts is an optional
+    easy swim, so distance / duration / TSS are set by hand and the body cannot be the source
+    (12/18: a whole-week apply would have cut Allison's CSS test from 70 min / TSS 38 to 60 / 22).
+    """
+    from tp_mcp.tools.lo_render import is_test_title
     from tp_mcp.tools.lo_review import planned_distance_m
     from tp_mcp.tools.lo_swim import estimate_swim
 
     out = []
     for w in rows:
-        if str(w.get("sport")) != "Swim":
+        if str(w.get("sport")) != "Swim" or is_test_title(w.get("title")):
             continue
         body_m = planned_distance_m(w.get("description"))
         tp_km = w.get("distance_planned_km")

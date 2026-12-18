@@ -290,6 +290,16 @@ async def test_sync_fixes_swim_distance_from_body(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_sync_leaves_test_swims_alone(tmp_path, monkeypatch):
+    monkeypatch.setenv("TP_LO_SNAPSHOT_DIR", str(tmp_path))
+    css = row("6", "CSS測驗", "Swim",
+              "- 暖身游300公尺\n- 400公尺全力計時\n- 輕鬆游／休息10~15分鐘（可慢游200~300公尺放鬆）\n"
+              "- 200公尺全力計時\n- 緩游200公尺\n－－\n說明", None, km=1.85)
+    out, upd = await _sync([css])
+    assert upd.call_count == 0 and out["counts"]["swim_fixed"] == 0
+
+
+@pytest.mark.asyncio
 async def test_sync_reports_a_write_that_did_not_land(tmp_path, monkeypatch):
     monkeypatch.setenv("TP_LO_SNAPSHOT_DIR", str(tmp_path))
     rows = [row("7", "節奏騎", "Bike", TEMPO_BODY + "－－\n說明", tempo(5))]
