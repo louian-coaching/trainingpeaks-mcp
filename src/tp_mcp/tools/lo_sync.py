@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -269,7 +270,17 @@ def stale_explanation_numbers(old_body: str, new_body: str, new_explanation: str
     just points at what to update."""
     removed = _meaningful_numbers(old_body) - _meaningful_numbers(new_body)
     expl = re.sub(r"\s+", "", new_explanation or "")
-    return sorted(t for t in removed if t in expl)
+    out = {t for t in removed if t in expl}
+    # FORK 2026-12-18: the explanation usually spells set counts in Chinese (「四組都落在…」), which a
+    # digit match never sees — a body that went 4組 → 5組 was synced with 「四組」 left behind.
+    for t in removed:
+        m = re.fullmatch(r"(\d+)(組|趟)", t)
+        if m and 1 <= int(m.group(1)) <= 10:
+            n = int(m.group(1))
+            for cn in ({"兩", "二"} if n == 2 else {"零一二三四五六七八九十"[n]}):
+                if cn + m.group(2) in expl:
+                    out.add(cn + m.group(2))
+    return sorted(out)
 
 
 def diff_rows(before: dict[str, dict[str, Any]], after: list[dict[str, Any]], start: str, end: str) -> dict[str, Any]:
@@ -436,6 +447,34 @@ def log_coach_edits(diff: dict[str, Any], athlete: str, window: tuple[str, str],
     return new_ids
 
 
+def swim_mismatches(rows: list[dict[str, Any]], th: dict[str, Any]) -> list[dict[str, Any]]:
+    """Swims whose body metres disagree with TP's distance field by ≥50 m, each with a ready ``fix``."""
+    from tp_mcp.tools.lo_review import planned_distance_m
+    from tp_mcp.tools.lo_swim import estimate_swim
+
+    out = []
+    for w in rows:
+        if str(w.get("sport")) != "Swim":
+            continue
+        body_m = planned_distance_m(w.get("description"))
+        tp_km = w.get("distance_planned_km")
+        if body_m and isinstance(tp_km, (int, float)) and tp_km and abs(body_m - tp_km * 1000) >= 50:
+            fix: dict[str, Any] = {"workout_id": str(w.get("id")), "distance_km": round(body_m / 1000, 3)}
+            # FORK 2026/10/16: the coach lengthened a swim → time and load move with it
+            # (黃之震 10/23 1800→2300 m was patched by hand). Estimate from CSS when known.
+            est = estimate_swim(w.get("description"), th.get("swim_css_sec")) if th.get("swim_css_sec") else None
+            if est:
+                fix["duration_minutes"] = est["duration_minutes"]
+                fix["tss_planned"] = est["tss_planned"]
+            out.append({"id": str(w.get("id")), "date": _day(w.get("date")), "title": w.get("title"),
+                        "body_m": body_m, "distance_planned_km": tp_km,
+                        "tp_duration_minutes": w.get("duration_minutes") or (
+                            round(w["duration_planned"] * 60) if w.get("duration_planned") else None),
+                        "tp_tss_planned": w.get("tss_planned"),
+                        "estimate": est, "fix": fix})
+    return out
+
+
 async def _settings_thresholds() -> tuple[dict[str, Any], str | None]:
     from tp_mcp.tools.settings import tp_get_athlete_settings
 
@@ -531,28 +570,7 @@ async def lo_diff_week(start_date: str, end_date: str, save_snapshot_after: bool
     if drafts:
         out["explanation_drafts"] = drafts
     # swims have no graph: check the body's metres against TP's distance field
-    from tp_mcp.tools.lo_review import planned_distance_m
-    from tp_mcp.tools.lo_swim import estimate_swim
-    swim_mis = []
-    for w in rows:
-        if str(w.get("sport")) != "Swim":
-            continue
-        body_m = planned_distance_m(w.get("description"))
-        tp_km = w.get("distance_planned_km")
-        if body_m and isinstance(tp_km, (int, float)) and tp_km and abs(body_m - tp_km * 1000) >= 50:
-            fix: dict[str, Any] = {"workout_id": str(w.get("id")), "distance_km": round(body_m / 1000, 3)}
-            # FORK 2026/10/16: the coach lengthened a swim → time and load move with it
-            # (黃之震 10/23 1800→2300 m was patched by hand). Estimate from CSS when known.
-            est = estimate_swim(w.get("description"), th.get("swim_css_sec")) if th.get("swim_css_sec") else None
-            if est:
-                fix["duration_minutes"] = est["duration_minutes"]
-                fix["tss_planned"] = est["tss_planned"]
-            swim_mis.append({"id": str(w.get("id")), "date": _day(w.get("date")), "title": w.get("title"),
-                             "body_m": body_m, "distance_planned_km": tp_km,
-                             "tp_duration_minutes": w.get("duration_minutes") or (
-                                 round(w["duration_planned"] * 60) if w.get("duration_planned") else None),
-                             "tp_tss_planned": w.get("tss_planned"),
-                             "estimate": est, "fix": fix})
+    swim_mis = swim_mismatches(rows, th)
     if swim_mis:
         out["swim_distance_mismatch"] = swim_mis
     if save_snapshot_after:
@@ -565,6 +583,223 @@ async def lo_diff_week(start_date: str, end_date: str, save_snapshot_after: bool
                    "description (body + explanation with numbers / race-day counts updated) — nothing is "
                    "written; review, fix `unresolved`, write with lo_update_workout_verified, then validate "
                    "(R80 checks explanation numbers against the body).")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# FORK 2026-12-18 (自動排課首跑檢討，教練核准設計稿): the whole round in one call
+# ---------------------------------------------------------------------------
+
+MAX_DIFF_BATCH = 9   # 教練 12/18 裁示：每批 9 位
+
+
+def roster_ids(path: str) -> list[str]:
+    """TP athlete ids from a roster file: a JSON list, or the text ``autoplan.py done``
+    prints (``slug｜TP｜<id>`` per line; non-TP lines are skipped)."""
+    text = Path(str(path)).expanduser().read_text(encoding="utf-8")
+    try:
+        data = json.loads(text)
+        if isinstance(data, list):
+            return [str(x.get("id") if isinstance(x, dict) else x).strip() for x in data if x]
+    except ValueError:
+        pass
+    out = []
+    for ln in text.splitlines():
+        parts = [p.strip() for p in re.split(r"[｜|]", ln) if p.strip()]
+        if len(parts) >= 3 and parts[1].upper() == "TP":
+            out.append(parts[2])
+        elif len(parts) == 1 and parts[0].isdigit():
+            out.append(parts[0])
+    return out
+
+
+def _diff_row(athlete: str, res: dict[str, Any], file: str | None) -> dict[str, Any]:
+    n = {k: len(res.get(k) or []) for k in ("added", "deleted", "changed", "completed_since",
+                                            "stale_bodies", "stale_unexplained", "swim_distance_mismatch")}
+    touched = n["added"] + n["deleted"] + n["changed"]
+    row: dict[str, Any] = {"athlete": athlete, "status": "changed" if touched else "unchanged", **n,
+                           "edit_log_ids": res.get("edit_log_ids") or [], "file": file}
+    if res.get("warning"):
+        row["warning"] = "no snapshot covered this week"
+    return row
+
+
+async def lo_diff_weeks_batch(athletes: list[Any], start_date: str, end_date: str, save_dir: str,
+                              roster_file: str | None = None, skip_existing: bool = True,
+                              time_budget_s: float = 55.0, save_snapshot_after: bool = True) -> dict[str, Any]:
+    """``lo_diff_week`` for a whole round of athletes; full results go to files.
+
+    One athlete at a time (each diff already reads a week of details). At most
+    ``MAX_DIFF_BATCH`` athletes are diffed per call and no new one starts after
+    ``time_budget_s``; the rest come back under ``remaining`` — the same call again continues,
+    because an athlete whose result file is already in ``save_dir`` is not diffed twice
+    (a second diff would find nothing: the first one refreshed the snapshot). Use a fresh
+    ``save_dir`` for every round.
+    """
+    ids: list[str] = []
+    try:
+        extra = roster_ids(roster_file) if roster_file else []
+    except OSError as e:
+        return {"isError": True, "error_code": "INVALID_ARGS", "message": f"roster_file: {e}"}
+    for a in list(athletes or []) + extra:
+        a = str(a).strip()
+        if a and a not in ids:
+            ids.append(a)
+    if not ids:
+        return {"isError": True, "error_code": "INVALID_ARGS", "message": "athletes or roster_file is required"}
+    if not save_dir:
+        return {"isError": True, "error_code": "INVALID_ARGS", "message": "save_dir is required"}
+    sd = Path(str(save_dir)).expanduser()
+    try:
+        sd.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        return {"isError": True, "error_code": "SAVE_DIR_UNWRITABLE", "message": f"{sd}: {e}"}
+
+    started = time.monotonic()
+    rows: list[dict[str, Any]] = []
+    remaining: list[str] = []
+    done = 0
+    for ath in ids:
+        token = athlete_override.set(ath)
+        try:
+            key = _athlete_key()
+            f = sd / f"diff_{key}_{start_date}_{end_date}.json"
+            if skip_existing and f.exists():
+                try:
+                    rows.append({**_diff_row(ath, json.loads(f.read_text(encoding="utf-8")), str(f)),
+                                 "cached": True})
+                    continue
+                except ValueError:
+                    pass
+            if done >= MAX_DIFF_BATCH or time.monotonic() - started > max(1.0, float(time_budget_s)):
+                remaining.append(ath)
+                continue
+            try:
+                res = await lo_diff_week(start_date, end_date, save_snapshot_after=save_snapshot_after,
+                                         save_to=str(sd / f"readback_{key}.json"))
+            except Exception as e:  # noqa: BLE001 — one athlete must not sink the round
+                res = {"isError": True, "error_code": "EXCEPTION", "message": f"{type(e).__name__}: {e}"}
+            done += 1
+            if not isinstance(res, dict) or res.get("isError"):
+                # not written to disk: the snapshot was not refreshed either, so the next call retries
+                rows.append({"athlete": ath, "status": "error",
+                             "error_code": (res or {}).get("error_code") or "ERROR",
+                             "message": str((res or {}).get("message") or "")[:160]})
+                continue
+            try:
+                f.write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
+                rows.append(_diff_row(ath, res, str(f)))
+            except OSError as e:
+                rows.append({**_diff_row(ath, res, None), "save_warning": str(e)[:160]})
+        finally:
+            athlete_override.reset(token)
+
+    ok = [r for r in rows if r["status"] != "error"]
+    totals = {k: sum(int(r.get(k) or 0) for r in ok)
+              for k in ("added", "deleted", "changed", "stale_bodies", "stale_unexplained", "swim_distance_mismatch")}
+    return {
+        "success": True, "date_range": {"start": start_date, "end": end_date},
+        "requested": len(ids), "done": done,
+        "counts": {s: sum(1 for r in rows if r["status"] == s) for s in ("changed", "unchanged", "error")},
+        "cached": sum(1 for r in rows if r.get("cached")),
+        "totals": totals, "remaining": remaining,
+        "retry": [r["athlete"] for r in rows if r["status"] == "error"],
+        "complete": not remaining and not any(r["status"] == "error" for r in rows),
+        "rows": rows, "save_dir": str(sd), "elapsed_s": round(time.monotonic() - started, 1),
+        "note": ("每位一檔 diff_<athlete>_<start>_<end>.json（lo_diff_week 的完整結果）＋ readback_<athlete>.json。"
+                 f"一次最多 {MAX_DIFF_BATCH} 位；remaining／retry 不是空的就用同樣參數再呼叫一次。"
+                 "同一位不會 diff 兩次（第一次已刷新快照），每一輪請用新的 save_dir。"
+                 "有 stale_bodies 的人接著跑 lo_sync_from_structure。"),
+    }
+
+
+async def lo_sync_from_structure(start_date: str, end_date: str, workout_ids: list[Any] | None = None,
+                                 mode: str = "apply", fix_swim: bool = True) -> dict[str, Any]:
+    """Make the text follow the graph for a week (PROC-80): body re-rendered from the structure,
+    the explanation's numbers swapped to match, swims' distance/time/TSS set from the body.
+
+    ``mode='apply'`` (default, 教練 12/18 裁示) writes each row with read-back verification;
+    ``'dry_run'`` only reports. A workout whose explanation still quotes a number the new body
+    no longer has is NOT written — it comes back under ``needs_review`` with the draft.
+    Sentences are never rewritten: ``changed_lines`` shows what moved so the caller can fix
+    wording (e.g. a cadence cue the coach removed) by hand.
+    """
+    from tp_mcp.tools.lo_expl_sync import compose_description, draft_explanation
+    from tp_mcp.tools.lo_tools import _update_verified, lo_get_week_for_validate
+
+    if mode not in ("apply", "dry_run"):
+        return {"isError": True, "error_code": "INVALID_ARGS", "message": "mode must be apply or dry_run"}
+    only = {str(i).strip() for i in (workout_ids or []) if str(i).strip()}
+    tmp = str(snapshot_dir() / f"_sync_{_athlete_key()}_{start_date}_{end_date}.json")
+    Path(tmp).expanduser().parent.mkdir(parents=True, exist_ok=True)
+    week = await lo_get_week_for_validate(start_date=start_date, end_date=end_date, save_to=tmp,
+                                          _snapshot=False)
+    if isinstance(week, dict) and week.get("isError"):
+        return week
+    rows = [w for w in (week.get("rows") or []) if not only or str(w.get("id")) in only]
+    th, err = await _settings_thresholds()
+    out: dict[str, Any] = {"success": True, "mode": mode, "date_range": {"start": start_date, "end": end_date},
+                           "thresholds": th}
+    if err:
+        out["render_warning"] = err
+    synced: list[dict[str, Any]] = []
+    review: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    in_sync = skipped = 0
+    for w in rows:
+        r = render_for_workout(w, th)
+        if not r.get("renderable"):
+            skipped += 1
+            continue
+        if r.get("in_sync"):
+            in_sync += 1
+            continue
+        wid = str(w.get("id"))
+        cur_body, expl = split_description(w.get("description"))
+        target = r["suggested_body"]
+        d = draft_explanation(cur_body, target, expl)
+        row: dict[str, Any] = {"id": wid, "date": _day(w.get("date")), "sport": w.get("sport"),
+                               "title": w.get("title"), "changed_lines": r["changed_lines"],
+                               "replacements": d["replacements"]}
+        left = stale_explanation_numbers(cur_body, target, d["draft"])
+        new_desc = compose_description(target, d["draft"], cur_body)
+        if left:
+            review.append({**row, "unresolved": left, "draft_description": new_desc})
+            continue
+        if mode == "apply":
+            res = await _update_verified(wid, description=new_desc)
+            res.pop("_after", None)
+            if not res.get("success"):
+                failed.append({**row, "error_code": res.get("error_code") or "WRITE_NOT_LANDED",
+                               "message": str(res.get("message") or "")[:160]})
+                continue
+            row["written"] = True
+        synced.append(row)
+
+    swim_fixed: list[dict[str, Any]] = []
+    if fix_swim:
+        for m in swim_mismatches(rows, th):
+            fix = dict(m["fix"])
+            wid = fix.pop("workout_id")
+            row = {"id": wid, "date": m["date"], "title": m["title"], "fix": fix}
+            if mode == "apply":
+                res = await _update_verified(wid, **fix)
+                res.pop("_after", None)
+                if not res.get("success"):
+                    failed.append({**row, "error_code": res.get("error_code") or "WRITE_NOT_LANDED",
+                                   "message": str(res.get("message") or "")[:160]})
+                    continue
+                row["written"] = True
+            swim_fixed.append(row)
+
+    out.update({"synced": synced, "swim_fixed": swim_fixed, "needs_review": review, "failed": failed,
+                "counts": {"synced": len(synced), "swim_fixed": len(swim_fixed), "needs_review": len(review),
+                           "failed": len(failed), "already_in_sync": in_sync, "not_renderable": skipped}})
+    if failed:
+        out["success"] = False
+    out["next"] = ("synced[].changed_lines＝本體哪幾行照圖換了；說明段只換數字，敘述句（踏頻、前後天、為什麼這樣排）"
+                   "沒動，逐堂看一眼。needs_review＝說明段還引用新本體已經沒有的數字，沒寫入，"
+                   "改好 draft_description 再用 lo_update_workout_verified 寫。之後整週讀回跑 validate（R80）。")
     return out
 
 
@@ -741,6 +976,83 @@ def register_lo_sync(tools: list[Any], handlers: dict[str, Any]) -> None:
             "required": ["workout_ids"],
         },
     ))
+
+    tools.append(Tool(
+        name="lo_diff_weeks_batch",
+        description=(
+            "lo_diff_week for a whole round of athletes in one call (改課收帳整輪跑): full results are "
+            "written to save_dir (diff_<athlete>_<start>_<end>.json + readback_<athlete>.json) and the "
+            "response is one summary row per athlete — counts of added / deleted / changed, stale bodies, "
+            "edit_log_ids. Up to 9 athletes per call, one at a time, none started after time_budget_s; "
+            "`remaining` / `retry` non-empty → call again with the same arguments (an athlete whose file is "
+            "already in save_dir is not diffed twice — the first diff refreshed the snapshot). Use a fresh "
+            "save_dir for every round. Pass `athletes` (TP ids) and/or `roster_file` (the text printed by "
+            "tp-ai-layer/tools/autoplan.py done, or a JSON list)."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "athletes": {"type": "array", "items": {"type": "string"},
+                             "description": "TP athlete ids or names. Omit when roster_file is given."},
+                "roster_file": {"type": "string",
+                                "description": ("File ON THE MACHINE RUNNING THIS SERVER: `autoplan.py done` "
+                                                "output (slug｜TP｜id per line) or a JSON list of ids.")},
+                "start_date": {"type": "string", "description": "YYYY-MM-DD"},
+                "end_date": {"type": "string", "description": "YYYY-MM-DD"},
+                "save_dir": {"type": "string",
+                             "description": "Directory ON THE MACHINE RUNNING THIS SERVER; fresh for each round."},
+                "skip_existing": {"type": "boolean", "default": True},
+                "time_budget_s": {"type": "number", "default": 55,
+                                  "description": "No new athlete starts after this many seconds (bridge waits ~80 s)."},
+                "save_snapshot": {"type": "boolean", "default": True},
+            },
+            "required": ["start_date", "end_date", "save_dir"],
+        },
+    ))
+    tools.append(Tool(
+        name="lo_sync_from_structure",
+        description=(
+            "Make the text follow the graph for one athlete's week (PROC-80, after the coach edited in the "
+            "TP builder): every Bike/Run body that no longer matches its structure is re-rendered (coach's "
+            "own lines kept where the numbers match, auxiliary lines such as 彈力帶喚醒 kept in place), the "
+            "explanation's numbers are swapped to match, and a swim whose body metres disagree with the "
+            "distance field gets distance / duration / TSS from the body. mode='apply' (default) writes each "
+            "row with read-back verification; 'dry_run' only reports. A workout whose explanation still "
+            "quotes a number the new body no longer has is NOT written and comes back under needs_review "
+            "with a draft. Sentences are never rewritten — check changed_lines for wording the edit made "
+            "wrong (cadence cues, 前後天). Test workouts (測驗 / Ramp) are left alone."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "start_date": {"type": "string", "description": "YYYY-MM-DD"},
+                "end_date": {"type": "string", "description": "YYYY-MM-DD"},
+                "workout_ids": {"type": "array", "items": {"type": "string"},
+                                "description": "Only these workouts of the week (default: all that are out of sync)."},
+                "mode": {"type": "string", "enum": ["apply", "dry_run"], "default": "apply"},
+                "fix_swim": {"type": "boolean", "default": True,
+                             "description": "Also set swim distance / duration / TSS from the body."},
+            },
+            "required": ["start_date", "end_date"],
+        },
+    ))
+
+    async def _h_diff_batch(args: dict[str, Any]) -> dict[str, Any]:
+        return await lo_diff_weeks_batch(
+            athletes=list(args.get("athletes") or []), start_date=args["start_date"], end_date=args["end_date"],
+            save_dir=str(args.get("save_dir") or ""), roster_file=args.get("roster_file"),
+            skip_existing=bool(args.get("skip_existing", True)),
+            time_budget_s=float(args.get("time_budget_s", 55)),
+            save_snapshot_after=bool(args.get("save_snapshot", True)))
+
+    async def _h_sync(args: dict[str, Any]) -> dict[str, Any]:
+        return await lo_sync_from_structure(
+            start_date=args["start_date"], end_date=args["end_date"],
+            workout_ids=list(args.get("workout_ids") or []), mode=str(args.get("mode", "apply")),
+            fix_swim=bool(args.get("fix_swim", True)))
+
+    handlers["lo_diff_weeks_batch"] = _h_diff_batch
+    handlers["lo_sync_from_structure"] = _h_sync
 
     async def _h_diff(args: dict[str, Any]) -> dict[str, Any]:
         return await lo_diff_week(start_date=args["start_date"], end_date=args["end_date"],

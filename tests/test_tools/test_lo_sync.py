@@ -351,7 +351,7 @@ def test_stale_explanation_numbers_found():
     old = "- 1.6公里@4:05~3:58/km+恢復慢跑400公尺, 3組"
     new = "- 1.2公里@4:05~3:58/km+恢復慢跑400公尺, 4組"
     expl = "今天三組1.6公里，配速4:05~3:58/km，組間400公尺慢跑。"
-    assert stale_explanation_numbers(old, new, expl) == ["1.6公里"]
+    assert stale_explanation_numbers(old, new, expl) == ["1.6公里", "三組"]   # 12/18：中文寫的組數也抓
 
 
 def test_stale_explanation_numbers_surface_in_diff():
@@ -359,8 +359,8 @@ def test_stale_explanation_numbers_surface_in_diff():
                         desc="- 1.6公里@4:05~3:58/km, 3組\n－－\n三組1.6公里")}
     after = [_row("1", "2026-10-07", sport="Run", desc="- 1.2公里@4:05~3:58/km, 4組\n－－\n三組1.6公里")]
     d = diff_rows(before, after, "2026-10-05", "2026-10-11")
-    assert d["changed"][0]["changes"]["stale_explanation_numbers"] == ["1.6公里"]
-    assert d["stale_explanations"][0]["numbers"] == ["1.6公里"]
+    assert d["changed"][0]["changes"]["stale_explanation_numbers"] == ["1.6公里", "三組"]
+    assert d["stale_explanations"][0]["numbers"] == ["1.6公里", "三組"]
 
 
 @pytest.mark.asyncio

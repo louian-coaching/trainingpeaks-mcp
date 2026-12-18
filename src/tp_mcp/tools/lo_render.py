@@ -388,6 +388,38 @@ def _sig_lines(body: str) -> list[tuple[str, tuple[str, ...]]]:
     return out
 
 
+# FORK 2026-12-18 (首跑檢討，教練核准設計稿): two kinds of body text the graph cannot express
+# were reported as "stale" on every diff — 12/18 改課收帳把它們列成「判讀誤報、沒動」。
+#   1. test workouts (5公里測驗 / Ramp Test / CSS測驗): the protocol is written by hand.
+#   2. auxiliary lines with no intensity target (彈力帶喚醒、等長、單腿站立平衡…): they carry
+#      numbers (10步、30秒) so they looked like structure lines the graph had lost.
+TEST_TITLE_HINTS = ("測驗", "測試", "Ramp")
+AUX_LINE_HINTS = ("左右各", "彈力帶", "等長", "單腿站立", "滾筒", "來回", "動態熱身")
+
+
+def is_test_title(title: str | None) -> bool:
+    return any(k in (title or "") for k in TEST_TITLE_HINTS)
+
+
+def is_aux_line(line: str) -> bool:
+    """A body line the structure never holds: no ``@`` target and an exercise-style cue."""
+    return "@" not in line and any(k in line for k in AUX_LINE_HINTS)
+
+
+def _reinsert_aux(cur_lines: list[str], suggested: list[str]) -> list[str]:
+    """Put the auxiliary lines of the current body back where they stood (after the
+    nearest earlier line that survived into ``suggested``; at the top when none did)."""
+    out = list(suggested)
+    pos = 0
+    for ln in cur_lines:
+        if is_aux_line(ln):
+            out.insert(pos, ln)
+            pos += 1
+        elif ln in out[pos:]:
+            pos = out.index(ln, pos) + 1
+    return out
+
+
 def _line_role(line: str) -> str | None:
     if "熱身" in line or "暖身" in line:
         return "warm"
@@ -405,7 +437,7 @@ def compare_body(current_body: str, rendered: list[str]) -> dict[str, Any]:
     rendered body also has them.
     """
     cur = _sig_lines(current_body)
-    pool = [(ln, sig) for ln, sig in cur if sig]
+    pool = [(ln, sig) for ln, sig in cur if sig and not is_aux_line(ln)]
     used = [False] * len(pool)
     suggested: list[str] = []
     changed: list[dict[str, str]] = []
@@ -430,6 +462,8 @@ def compare_body(current_body: str, rendered: list[str]) -> dict[str, Any]:
     for i, (ln, _) in enumerate(pool):
         if not used[i]:
             changed.append({"old": ln})
+    if any(is_aux_line(ln) for ln, _ in cur):
+        suggested = _reinsert_aux([ln for ln, _ in cur], suggested)
     cur_sigs = [s for _, s in pool]
     ren_sigs = [line_signature(r) for r in rendered if line_signature(r)]
     in_sync = len(cur_sigs) == len(ren_sigs) and all(sig_eq(a, b) for a, b in zip(cur_sigs, ren_sigs, strict=True))
@@ -446,6 +480,8 @@ def render_for_workout(detail: dict[str, Any], th: dict[str, Any]) -> dict[str, 
     sw = detail.get("structured_workout")
     if sport not in ("Bike", "Run") or not isinstance(sw, dict) or not sw.get("structure"):
         return {"renderable": False, "reason": "no structured_workout (or not Bike/Run)"}
+    if is_test_title(str(detail.get("title") or "")):
+        return {"renderable": False, "reason": "test workout: the body is written by hand, not rendered from the graph"}
     metric = str(sw.get("primaryIntensityMetric") or "")
     if metric == "percentOfThresholdPace" and not th.get("run_pace_sec"):
         return {"renderable": False, "reason": "run threshold pace missing in settings"}

@@ -59,6 +59,8 @@ class TestListTools:
             "lo_verify_intervals",
             "lo_verify_intervals_batch",  # FORK 2026-11-22
             "lo_diff_week",
+            "lo_diff_weeks_batch",
+            "lo_sync_from_structure",
             "lo_render_body",
             "lo_delete_workouts_batch",
             "lo_get_workouts_summary",

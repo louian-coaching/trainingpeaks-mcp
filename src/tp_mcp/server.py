@@ -1780,6 +1780,7 @@ _ATHLETE_EXEMPT_TOOLS.add("lo_version")  # local, not athlete-scoped
 _ATHLETE_EXEMPT_TOOLS.add("lo_capability_scan")  # takes its own `athletes` list
 _ATHLETE_EXEMPT_TOOLS.add("lo_settings_audit")  # FORK 2026-11-16: takes its own `athletes` list
 _ATHLETE_EXEMPT_TOOLS.add("lo_verify_intervals_batch")  # FORK 2026-11-22: every item carries its own athlete
+_ATHLETE_EXEMPT_TOOLS.add("lo_diff_weeks_batch")  # FORK 2026-12-18: takes its own `athletes` list
 # FORK 2026-11-12: training plans belong to the coach, not to a targeted athlete.
 _ATHLETE_EXEMPT_TOOLS |= {
     "tp_list_training_plans", "tp_get_training_plan", "tp_get_training_plan_workouts",
@@ -1892,7 +1893,7 @@ _READ_ONLY_EXTRA = {  # FORK: lo_ read tools
     "tp_auth_status", "lo_get_week_for_validate", "lo_diff_week", "lo_weekly_check", "lo_load_baseline",
     "lo_version", "lo_capability_scan", "lo_weather_history", "lo_weather_forecast",
     "lo_plan_get_workouts", "lo_plan_get_strength_workouts", "lo_verify_intervals_batch",
-    "lo_daily_signals",
+    "lo_daily_signals", "lo_diff_weeks_batch",
 }
 
 # Irrecoverable data removal. Everything else that writes is recoverable by a
