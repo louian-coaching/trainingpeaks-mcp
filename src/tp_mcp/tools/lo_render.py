@@ -164,8 +164,16 @@ def _length(step: dict[str, Any]) -> tuple[str, float]:
 # ---------------------------------------------------------------------------
 
 
+# FORK 2026-12-18 (實測): 變速跑的慢段在圖上是 rest 類、但有配速（謝昌泓 12/22：3分鐘@4:54~4:45/km
+# +3分鐘@6:08~5:49/km）。Rest steps used to render as bare 「慢跑恢復3分鐘」, so the body looked stale
+# and lo_sync_from_structure(apply) would have rewritten a correct body. A rest step whose target
+# starts at ≥70% of threshold is a float, not a jog: it renders with its target. Either writing of a
+# targeted rest step counts as in sync (see ``alts`` in render_body_lines / compare_body).
+FLOAT_REST_MIN_PCT = 70.0
+
+
 def _part(step: dict[str, Any], *, sport: str, metric: str, th: dict[str, Any],
-          role: str, big_hours: bool, easy: bool = False) -> str:
+          role: str, big_hours: bool, easy: bool = False, rest_target: bool | None = None) -> str:
     """One step → text. role: warm | cool | rest | work."""
     kind, val = _length(step)
     pct, cad = _targets(step)
@@ -182,7 +190,8 @@ def _part(step: dict[str, Any], *, sport: str, metric: str, th: dict[str, Any],
         if role == "cool" and kind == "s":
             return f"緩跑{amount}"
         if role == "rest" and kind == "s":
-            return f"慢跑恢復{amount}"
+            show = (bool(pct) and pct[0] >= FLOAT_REST_MIN_PCT) if rest_target is None else rest_target
+            return f"{amount}{inten}" if show and inten else f"慢跑恢復{amount}"
         return f"{amount}{inten}"
     prefix = {"warm": "熱身騎", "cool": "緩騎", "rest": "恢復"}.get(role, "")
     return f"{prefix}{amount}{inten}{_cad(cad)}"
@@ -199,8 +208,13 @@ def _role(step: dict[str, Any], *, first: bool, last: bool, in_rep: bool) -> str
     return "work"
 
 
-def render_body_lines(sw: dict[str, Any], sport: str, th: dict[str, Any], title: str = "") -> list[str]:
-    """structured_workout → list of ``- …`` lines (no ``－－``)."""
+def render_body_lines(sw: dict[str, Any], sport: str, th: dict[str, Any], title: str = "",
+                      alts: dict[str, str] | None = None) -> list[str]:
+    """structured_workout → list of ``- …`` lines (no ``－－``).
+
+    ``alts`` (optional, filled in place): rendered line → the other accepted writing of the same
+    line, for repetition lines with a targeted run rest step (with / without the rest target).
+    """
     blocks = [b for b in (sw.get("structure") or []) if isinstance(b, dict)]
     metric = str(sw.get("primaryIntensityMetric") or "percentOfFtp")
     lines: list[str] = []
@@ -242,6 +256,15 @@ def render_body_lines(sw: dict[str, Any], sport: str, th: dict[str, Any], title:
         if reps > 1:
             line += f", {reps}組"
         lines.append(line)
+        if alts is not None and sport == "Run":
+            other = []
+            for st, p in zip(steps, parts, strict=True):
+                if _role(st, first=False, last=False, in_rep=True) == "rest" and _targets(st)[0]:
+                    p = _part(st, sport=sport, metric=metric, th=th, role="rest", big_hours=False, easy=easy,
+                              rest_target=p.startswith("慢跑恢復"))
+                other.append(p)
+            if other != parts:
+                alts[line] = "- " + joiner.join(other) + (f", {reps}組" if reps > 1 else "")
     # house style: a run body ends with 伸展; warm-up line already carries +伸展
     if sport == "Run" and (not lines or lines[-1] != "- 伸展"):
         lines.append("- 伸展")
@@ -428,7 +451,7 @@ def _line_role(line: str) -> str | None:
     return None
 
 
-def compare_body(current_body: str, rendered: list[str]) -> dict[str, Any]:
+def compare_body(current_body: str, rendered: list[str], alts: dict[str, str] | None = None) -> dict[str, Any]:
     """Match rendered lines to current lines by numeric signature.
 
     Returns ``{in_sync, suggested_body, changed_lines}``. A current line whose
@@ -441,6 +464,11 @@ def compare_body(current_body: str, rendered: list[str]) -> dict[str, Any]:
     used = [False] * len(pool)
     suggested: list[str] = []
     changed: list[dict[str, str]] = []
+    alt_sig = {r: line_signature(a) for r, a in (alts or {}).items()}
+
+    def same(cur_sig: tuple[str, ...], r: str) -> bool:
+        return sig_eq(cur_sig, line_signature(r)) or (r in alt_sig and sig_eq(cur_sig, alt_sig[r]))
+
     for r in rendered:
         sig = line_signature(r)
         if not sig:
@@ -450,7 +478,7 @@ def compare_body(current_body: str, rendered: list[str]) -> dict[str, Any]:
         # cool-down slot once the coach widened the warm-up (Nathan 10/22) — the suggested
         # body then had two 熱身 lines. Same-role lines first; a warm/cool label clash never matches.
         rr = _line_role(r)
-        cands = [i for i, (ln, s) in enumerate(pool) if not used[i] and sig_eq(s, sig)
+        cands = [i for i, (ln, s) in enumerate(pool) if not used[i] and same(s, r)
                  and not (rr and _line_role(ln) and rr != _line_role(ln))]
         hit = next((i for i in cands if _line_role(pool[i][0]) == rr), cands[0] if cands else None)
         if hit is not None:
@@ -465,8 +493,8 @@ def compare_body(current_body: str, rendered: list[str]) -> dict[str, Any]:
     if any(is_aux_line(ln) for ln, _ in cur):
         suggested = _reinsert_aux([ln for ln, _ in cur], suggested)
     cur_sigs = [s for _, s in pool]
-    ren_sigs = [line_signature(r) for r in rendered if line_signature(r)]
-    in_sync = len(cur_sigs) == len(ren_sigs) and all(sig_eq(a, b) for a, b in zip(cur_sigs, ren_sigs, strict=True))
+    ren_lines = [r for r in rendered if line_signature(r)]
+    in_sync = len(cur_sigs) == len(ren_lines) and all(same(a, r) for a, r in zip(cur_sigs, ren_lines, strict=True))
     return {
         "in_sync": in_sync,
         "suggested_body": "\n".join(suggested) + "\n",
@@ -487,7 +515,8 @@ def render_for_workout(detail: dict[str, Any], th: dict[str, Any]) -> dict[str, 
         return {"renderable": False, "reason": "run threshold pace missing in settings"}
     if metric != "percentOfThresholdPace" and not (th.get("run_ftp") if sport == "Run" else th.get("bike_ftp")):
         return {"renderable": False, "reason": "FTP missing in settings"}
-    rendered = render_body_lines(sw, sport, th, str(detail.get("title") or ""))
+    alts: dict[str, str] = {}
+    rendered = render_body_lines(sw, sport, th, str(detail.get("title") or ""), alts=alts)
     body, rest = split_description(detail.get("description"))
-    cmp = compare_body(body, rendered)
+    cmp = compare_body(body, rendered, alts)
     return {"renderable": True, "rendered_body": "\n".join(rendered) + "\n", **cmp, "explanation": rest}

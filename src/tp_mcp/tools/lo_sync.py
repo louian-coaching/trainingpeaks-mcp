@@ -697,17 +697,32 @@ async def lo_diff_weeks_batch(athletes: list[Any], start_date: str, end_date: st
     ok = [r for r in rows if r["status"] != "error"]
     totals = {k: sum(int(r.get(k) or 0) for r in ok)
               for k in ("added", "deleted", "changed", "stale_bodies", "stale_unexplained", "swim_distance_mismatch")}
+    counts = {s: sum(1 for r in rows if r["status"] == s) for s in ("changed", "unchanged", "error")}
+    n_cached = sum(1 for r in rows if r.get("cached"))
+    # 12/18 實測：33 位分 4 次呼叫，每次都把之前跑過的人整列重貼一遍。只回「這次跑的」與
+    # 「有事的」；沒事的人只留 athlete＋status，之前跑過又沒事的只計數。
+    shown, quiet = [], 0
+    for r in rows:
+        busy = r["status"] != "unchanged" or any(
+            r.get(k) for k in ("stale_bodies", "swim_distance_mismatch", "completed_since", "warning"))
+        if r.get("cached") and not busy:
+            quiet += 1
+        elif busy:
+            shown.append({k: v for k, v in r.items() if v not in (0, [], None)})
+        else:
+            shown.append({"athlete": r["athlete"], "status": r["status"]})
+    rows = shown
     return {
         "success": True, "date_range": {"start": start_date, "end": end_date},
         "requested": len(ids), "done": done,
-        "counts": {s: sum(1 for r in rows if r["status"] == s) for s in ("changed", "unchanged", "error")},
-        "cached": sum(1 for r in rows if r.get("cached")),
+        "counts": counts, "cached": n_cached, "cached_quiet_not_listed": quiet,
         "totals": totals, "remaining": remaining,
         "retry": [r["athlete"] for r in rows if r["status"] == "error"],
-        "complete": not remaining and not any(r["status"] == "error" for r in rows),
+        "complete": not remaining and not counts["error"],
         "rows": rows, "save_dir": str(sd), "elapsed_s": round(time.monotonic() - started, 1),
         "note": ("每位一檔 diff_<athlete>_<start>_<end>.json（lo_diff_week 的完整結果）＋ readback_<athlete>.json。"
-                 f"一次最多 {MAX_DIFF_BATCH} 位；remaining／retry 不是空的就用同樣參數再呼叫一次。"
+                 f"一次最多 {MAX_DIFF_BATCH} 位（12/18 實測每位約 7 秒，55 秒通常跑 7~9 位）；"
+                 "remaining／retry 不是空的就用同樣參數再呼叫一次。rows 只列這次跑的與有事的人，totals 是整輪累計。"
                  "同一位不會 diff 兩次（第一次已刷新快照），每一輪請用新的 save_dir。"
                  "有 stale_bodies 的人接著跑 lo_sync_from_structure。"),
     }

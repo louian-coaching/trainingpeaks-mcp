@@ -98,6 +98,42 @@ async def test_diff_week_no_longer_lists_them_as_stale(tmp_path, monkeypatch):
     assert out["stale_bodies"] == [] and "stale_unexplained" not in out
 
 
+def _fartlek(rest_lo, rest_hi, work_s=180, rest_cls="rest"):
+    return {"primaryIntensityMetric": "percentOfThresholdPace", "primaryLengthMetric": "duration", "structure": [
+        single(step(300, lo=65, hi=75, cls="warmUp")),
+        rep(5, step(work_s, lo=90, hi=93), step(180, lo=rest_lo, hi=rest_hi, cls=rest_cls)),
+        single(step(300, lo=60, hi=70, cls="coolDown"))]}
+
+
+def test_float_rest_with_a_pace_is_in_sync_either_way():
+    """謝昌泓 12/22 變速跑：慢段在圖上是 rest 類但有配速，本體寫了配速 → 不該算過期。"""
+    alts: dict[str, str] = {}
+    ren = render_body_lines(_fartlek(72, 76), "Run", TH, "變速跑", alts=alts)
+    main = next(r for r in ren if "5組" in r)
+    assert "慢跑恢復" not in main and main.count("/km") == 2            # ≥70%：帶配速
+    assert "慢跑恢復3分鐘" in alts[main]
+    body = "- 暖身跑5分鐘+伸展\n" + main + "（全程連續、不停下來）\n- 緩跑5分鐘\n- 伸展\n"
+    assert compare_body(body, ren, alts)["in_sync"] is True
+    plain = body.replace(main, alts[main])
+    c = compare_body(plain, ren, alts)
+    assert c["in_sync"] is True and alts[main] in c["suggested_body"]   # 教練寫「慢跑恢復」也算一致、照留
+    r = render_for_workout(row("1", "變速跑", "Run", body + "－－\n說明", _fartlek(72, 76)), TH)
+    assert r["in_sync"] is True
+
+
+def test_jog_rest_keeps_the_old_writing_and_real_changes_still_show():
+    alts: dict[str, str] = {}
+    ren = render_body_lines(_fartlek(50, 65), "Run", TH, "速度間歇", alts=alts)
+    main = next(r for r in ren if "5組" in r)
+    assert "慢跑恢復3分鐘" in main                                       # <70%：照舊
+    body = "- 暖身跑5分鐘+伸展\n" + main + "\n- 緩跑5分鐘\n- 伸展\n"
+    assert compare_body(body, ren, alts)["in_sync"] is True
+    alts2: dict[str, str] = {}
+    ren2 = render_body_lines(_fartlek(72, 76, work_s=240), "Run", TH, "變速跑", alts=alts2)
+    c = compare_body(body, ren2, alts2)                                  # 快段 3→4 分鐘：真的改了
+    assert c["in_sync"] is False and any("4分鐘" in x.get("new", "") for x in c["changed_lines"])
+
+
 def test_chinese_set_counts_are_caught():
     old, new = TEMPO_BODY, TEMPO_BODY.replace("4組", "5組")
     assert stale_explanation_numbers(old, new, "四組6分鐘都落在225~252W就完成。") == ["四組"]
@@ -162,6 +198,12 @@ async def test_batch_never_diffs_an_athlete_twice_and_retries_errors(tmp_path):
     assert [c[0] for c in calls] == ["22"]                              # 11 came from its file
     assert second["cached"] == 1 and second["complete"] is True
     assert {x["athlete"]: x["status"] for x in second["rows"]} == {"11": "changed", "22": "unchanged"}
+    assert second["rows"][1] == {"athlete": "22", "status": "unchanged"}      # quiet rows stay short
+    with patch("tp_mcp.tools.lo_sync.lo_diff_week", _fake_diff(calls)):
+        third = await lo_diff_weeks_batch(["11", "22"], "2026-12-21", "2026-12-27", str(tmp_path))
+    assert [x["athlete"] for x in third["rows"]] == ["11"]                    # cached + quiet = counted only
+    assert third["cached_quiet_not_listed"] == 1 and third["counts"]["unchanged"] == 1
+    assert third["totals"]["changed"] == 1
 
 
 @pytest.mark.asyncio
