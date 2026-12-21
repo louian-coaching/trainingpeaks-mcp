@@ -5,7 +5,15 @@ import pytest
 
 from tp_mcp.client.http import APIResponse
 from tp_mcp.tools import lo_run_tss
-from tp_mcp.tools.lo_run_tss import classify, lo_run_tss_to_pace, run_power_zone, summary_totals
+from tp_mcp.tools.lo_run_tss import (
+    classify,
+    classify_rescale,
+    lo_run_tss_to_pace,
+    parse_pace,
+    rescale_factor,
+    run_power_zone,
+    summary_totals,
+)
 
 
 def test_classify():
@@ -139,3 +147,50 @@ async def test_bad_args():
     assert (await lo_run_tss_to_pace("2026-11-30", "2026-11-01"))["error_code"] == "INVALID_ARGS"
     assert (await lo_run_tss_to_pace("2024-01-01", "2026-11-30"))["error_code"] == "INVALID_ARGS"
     assert (await lo_run_tss_to_pace("2026-11-01", "2026-11-30", min_ratio=1.0))["error_code"] == "INVALID_ARGS"
+
+
+def test_parse_pace_and_factor():
+    assert parse_pace("5:05/km") == 305 and parse_pace("4:10") == 250 and parse_pace(250) == 250
+    assert parse_pace("abc") is None and parse_pace(None) is None
+    assert round(rescale_factor("5:05/km", "4:10/km"), 4) == round((250 / 305) ** 2, 4)
+    assert rescale_factor("5:05", None) is None
+
+
+def test_classify_rescale():
+    f = 0.5
+    assert classify_rescale(106.0, 106, f) == ("rescale", 53.0)        # already_pace → rescale
+    assert classify_rescale(194.0, 106, f) == ("rescale", 53.0)        # power_inflated → rescale
+    assert classify_rescale(53.2, 106, f) == ("already_rescaled", 53.0)
+    assert classify_rescale(80.0, 106, f) == ("other_source", None)    # left alone
+    assert classify_rescale(50.0, None, f) == ("no_rtss", None)
+    assert classify_rescale(80.0, 106, f, include_other=True) == ("rescale", 53.0)   # second threshold change
+
+
+@pytest.mark.asyncio
+async def test_rescale_write_and_rerun_idempotent():
+    fake = FakeClient({"powerZones": []})
+    r = await _run(fake, mode="write", rescale_from_pace="5:00/km", rescale_to_pace="4:00/km")
+    f = (240 / 300) ** 2
+    assert sorted(fake.puts) == sorted([("1", round(106 * f, 2)), ("2", round(40 * f, 2))])
+    assert r["write_status"] == {"written": 2} and r["rescale"]["factor"] == round(f, 4)
+    runs2 = [dict(x, tss_actual=fake.raw[x["id"]]["tssActual"]) for x in RUNS if x["sport"] == "Run"]
+    ps = _patches(fake)
+    for p in ps:
+        p.start()
+    try:
+        with patch.object(lo_run_tss, "_list_runs", AsyncMock(return_value=(runs2, None))):
+            fake.puts.clear()
+            r2 = await lo_run_tss_to_pace("2026-11-01", "2026-11-30", mode="write",
+                                          rescale_from_pace="5:00/km", rescale_to_pace="4:00/km")
+    finally:
+        for p in ps:
+            p.stop()
+    assert fake.puts == [] and r2["counts"] == {"already_rescaled": 2}
+
+
+@pytest.mark.asyncio
+async def test_rescale_bad_args():
+    r = await lo_run_tss_to_pace("2026-11-01", "2026-11-30", rescale_from_pace="5:05")
+    assert r["error_code"] == "INVALID_ARGS"
+    assert (await lo_run_tss_to_pace("2026-11-01", "2026-11-30", rescale_from_pace="9:00",
+                                     rescale_to_pace="3:00"))["error_code"] == "INVALID_ARGS"

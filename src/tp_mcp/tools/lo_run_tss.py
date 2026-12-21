@@ -17,6 +17,12 @@ TP 自己的分析端點（``/workout-analysis/v2/analyze/summary``）每堂都�
   * 讀回沒落地連續 3 堂就停（代表 TP 不接受手改或會重算），回報已改清單。
   * 分析端點 429：等 30 秒重試，最多 3 次；再撞就停在原地，回報下次從哪一堂接著跑。
 
+閾值換算（2026/12/21 加，羅教練：謝宗諭 5:05→4:10）：TP 存的 rTSS 是上傳當時用「當時的跑步閾值」算的，
+改閾值後舊課不會重算。帶 ``rescale_from_pace``＋``rescale_to_pace``（例 '5:05/km'→'4:10/km'）時，
+目標值改成 ``rTSS ×（新閾值秒÷舊閾值秒）²``（IF 與閾值速度成反比、TSS ∝ IF²），只動 power_inflated／already_pace
+（＝tssActual 是功率值或 TP 的 rTSS）；已等於目標值的列 ``already_rescaled``、不重寫，所以可重跑。
+呼叫端要確認舊值真的是當時算 rTSS 用的閾值（可用 rIF×NGP 反推）。
+
 限制：這只修「已上傳」的課。選手帳號的跑步 TSS 計算偏好要在 TP 網頁改（MCP 寫不到那個欄位，
 ``preferredRunningTssSource`` 讀回也不可信），沒改之前新上傳的跑步仍會用功率算——週檢可再跑一次 scan。
 """
@@ -60,6 +66,49 @@ def classify(tss_actual: Any, rtss: Any, min_ratio: float = 1.3) -> str:
     if t >= r * min_ratio:
         return "power_inflated"
     return "other_source"
+
+
+def parse_pace(v: Any) -> float | None:
+    """Pure: 'M:SS/km' | 'M:SS' | seconds → seconds per km."""
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v) if v > 0 else None
+    if not isinstance(v, str):
+        return None
+    t = v.strip().lower().replace("/km", "").strip()
+    try:
+        m, sec = t.split(":")
+        out = int(m) * 60 + float(sec)
+    except ValueError:
+        return None
+    return out if out > 0 else None
+
+
+def rescale_factor(from_pace: Any, to_pace: Any) -> float | None:
+    """Pure: TSS multiplier when the run threshold pace changes old→new = (new_sec / old_sec)²."""
+    a, b = parse_pace(from_pace), parse_pace(to_pace)
+    if not a or not b:
+        return None
+    return (b / a) ** 2
+
+
+def classify_rescale(tss_actual: Any, rtss: Any, factor: float, min_ratio: float = 1.3,
+                     include_other: bool = False) -> tuple[str, float | None]:
+    """Pure: rescale mode → (class, target). rescale | already_rescaled | base classes.
+
+    include_other=True also rescales other_source rows — for a second threshold change, when the runs
+    already hold an earlier rescaled value (tssActual < rTSS). The target always comes from TP's stored rTSS,
+    so from_pace stays the threshold of upload time (e.g. 5:05→4:10, later 5:05→4:05, never 4:10→4:05)."""
+    r = _num(rtss)
+    base = classify(tss_actual, rtss, min_ratio)
+    if r is None or r <= 0:
+        return base, None
+    target = round(r * factor, 2)
+    t = _num(tss_actual)
+    if t is not None and abs(t - target) <= max(0.6, 0.02 * target):
+        return "already_rescaled", target
+    if base in ("power_inflated", "already_pace") or (include_other and base == "other_source"):
+        return "rescale", target
+    return base, None
 
 
 def run_power_zone(settings: dict[str, Any]) -> dict[str, Any] | None:
@@ -133,6 +182,9 @@ async def lo_run_tss_to_pace(
     max_workouts: int = 200,
     force: bool = False,
     save_to: str | None = None,
+    rescale_from_pace: Any = None,
+    rescale_to_pace: Any = None,
+    rescale_include_other: bool = False,
 ) -> dict[str, Any]:
     from tp_mcp.tools.lo_review import athlete_identity
 
@@ -150,11 +202,20 @@ async def lo_run_tss_to_pace(
         return _err("INVALID_ARGS", "min_ratio must be a number")
     if min_ratio < 1.1:
         return _err("INVALID_ARGS", "min_ratio must be ≥ 1.1 (below that hrTSS/pace noise gets rewritten)")
+    factor = None
+    if rescale_from_pace is not None or rescale_to_pace is not None:
+        factor = rescale_factor(rescale_from_pace, rescale_to_pace)
+        if factor is None:
+            return _err("INVALID_ARGS", "rescale needs both rescale_from_pace and rescale_to_pace as 'M:SS/km'")
+        if not 0.4 <= factor <= 1.6:
+            return _err("INVALID_ARGS", f"rescale factor {factor:.3f} out of 0.4–1.6 — check the two paces")
     max_workouts = max(1, min(int(max_workouts), 500))
     ids = {str(i) for i in workout_ids} if workout_ids else None
 
     ident = await athlete_identity()
     out: dict[str, Any] = {**ident, "mode": mode, "range": [start_date, end_date], "min_ratio": min_ratio}
+    if factor is not None:
+        out["rescale"] = {"from": rescale_from_pace, "to": rescale_to_pace, "factor": round(factor, 4)}
 
     async with TPClient() as client:
         aid = await client.ensure_athlete_id()
@@ -206,13 +267,19 @@ async def lo_run_tss_to_pace(
                     continue
                 tot = summary_totals(body)
                 t = _num(w.get("tss_actual"))
-                cls = classify(t, tot["rTSS"], min_ratio)
+                if factor is not None:
+                    cls, target = classify_rescale(t, tot["rTSS"], factor, min_ratio, rescale_include_other)
+                else:
+                    cls, target = classify(t, tot["rTSS"], min_ratio), None
                 km = _num(w.get("distance_actual_km"))
-                rows.append({"id": wid, "date": w.get("date"), "title": w.get("title"),
-                             "km": round(km, 2) if km else None, "tss_actual": t,
-                             "rTSS": tot["rTSS"], "hrTSS": tot["hrTSS"], "IF": tot["IF"],
-                             "ratio": round(t / tot["rTSS"], 2) if t and tot["rTSS"] else None,
-                             "class": cls})
+                row = {"id": wid, "date": w.get("date"), "title": w.get("title"),
+                       "km": round(km, 2) if km else None, "tss_actual": t,
+                       "rTSS": tot["rTSS"], "hrTSS": tot["hrTSS"], "IF": tot["IF"],
+                       "ratio": round(t / tot["rTSS"], 2) if t and tot["rTSS"] else None,
+                       "class": cls}
+                if target is not None:
+                    row["target"] = target
+                rows.append(row)
                 await asyncio.sleep(0.15)
         if halted:
             out["halted"] = halted
@@ -220,8 +287,9 @@ async def lo_run_tss_to_pace(
         if mode == "write":
             fails_in_row = 0
             tss_fields_seen: dict[str, Any] | None = None
+            write_cls = "rescale" if factor is not None else "power_inflated"
             for row in rows:
-                if row.get("class") != "power_inflated":
+                if row.get("class") != write_cls:
                     continue
                 if fails_in_row >= NOT_LANDED_STOP:
                     row["status"] = "skipped_after_failures"
@@ -238,7 +306,7 @@ async def lo_run_tss_to_pace(
                     continue
                 if tss_fields_seen is None:
                     tss_fields_seen = _tss_fields(raw)
-                new = round(float(row["rTSS"]), 2)
+                new = round(float(row["target"] if factor is not None else row["rTSS"]), 2)
                 raw["tssActual"] = new
                 p = await client.put(ep, json=raw)
                 if p.is_error:
@@ -262,10 +330,14 @@ async def lo_run_tss_to_pace(
     counts: dict[str, int] = {}
     for r in rows:
         counts[r["class"]] = counts.get(r["class"], 0) + 1
-    infl = [r for r in rows if r["class"] == "power_inflated"]
+    infl = [r for r in rows if r["class"] == ("rescale" if factor is not None else "power_inflated")]
     out["counts"] = counts
-    out["power_inflated_tss"] = {"before": round(sum(r["tss_actual"] or 0 for r in infl), 1),
-                                 "after_if_rtss": round(sum(r["rTSS"] or 0 for r in infl), 1)}
+    if factor is not None:
+        out["rescale_tss"] = {"before": round(sum(r["tss_actual"] or 0 for r in infl), 1),
+                              "after": round(sum(r["target"] or 0 for r in infl), 1)}
+    else:
+        out["power_inflated_tss"] = {"before": round(sum(r["tss_actual"] or 0 for r in infl), 1),
+                                     "after_if_rtss": round(sum(r["rTSS"] or 0 for r in infl), 1)}
     if mode == "write":
         st: dict[str, int] = {}
         for r in infl:
@@ -273,10 +345,10 @@ async def lo_run_tss_to_pace(
         out["write_status"] = st
         out["next_step"] = ("寫完重抓 tp_get_fitness 看 CTL／ATL／TSB；選手帳號的跑步 TSS 偏好沒在 TP 網頁改成 rTSS 前，"
                             "新上傳的跑步仍會用功率算，週檢再跑一次 scan。")
-    keep = ("power_inflated",) if len(rows) > 40 else None
+    keep = ("power_inflated", "rescale") if len(rows) > 40 else None
     out["rows"] = [r for r in rows if keep is None or r["class"] in keep]
     if keep:
-        out["rows_note"] = f"共 {len(rows)} 堂，只列 power_inflated；完整清單用 save_to"
+        out["rows_note"] = f"共 {len(rows)} 堂，只列 power_inflated／rescale；完整清單用 save_to"
     if save_to:
         try:
             Path(save_to).write_text(json.dumps({**out, "rows": rows}, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -294,7 +366,9 @@ def register_lo_run_tss(tools: list[Any], handlers: dict[str, Any]) -> None:
     tools.append(Tool(name="lo_run_tss_to_pace", description=(
         "Runs whose TSS came from running power (Garmin, no run power zone → IF>1) → set tssActual to TP's own "
         "rTSS (pace). mode=scan lists only; write changes power_inflated runs (GET→PUT→read back). Refuses "
-        "power runners (run power zone set) unless force. Ask the coach before write."),
+        "power runners (run power zone set) unless force. Ask the coach before write. After the run threshold pace "
+        "changes, pass rescale_from_pace + rescale_to_pace (old→new, 'M:SS/km') to set tssActual = rTSS × "
+        "(new/old)² — rTSS stored by TP keeps the threshold of upload time; rerunnable (already_rescaled skipped)."),
         input_schema={"type": "object", "properties": {
             "start_date": {"type": "string", "description": "YYYY-MM-DD"},
             "end_date": {"type": "string", "description": "YYYY-MM-DD; span ≤ 730 days"},
@@ -304,12 +378,19 @@ def register_lo_run_tss(tools: list[Any], handlers: dict[str, Any]) -> None:
             "workout_ids": {"type": "array", "items": {"type": "string"}},
             "max_workouts": {"type": "integer", "default": 200},
             "force": {"type": "boolean", "default": False},
-            "save_to": {"type": "string"}},
+            "save_to": {"type": "string"},
+            "rescale_from_pace": {"type": "string",
+                                  "description": "threshold pace TP's stored rTSS was computed with, 'M:SS/km'"},
+            "rescale_to_pace": {"type": "string", "description": "new threshold pace, 'M:SS/km'"},
+            "rescale_include_other": {"type": "boolean", "default": False, "description": (
+                "also rescale runs whose tssActual is neither power nor rTSS (a value from an earlier rescale); "
+                "from_pace must still be the upload-time threshold")}},
             "required": ["start_date", "end_date"]}))
 
     async def _h(a):
         return await lo_run_tss_to_pace(a["start_date"], a["end_date"], a.get("mode", "scan"),
                                         a.get("min_ratio", 1.3), a.get("workout_ids"),
                                         int(a.get("max_workouts", 200)), bool(a.get("force", False)),
-                                        a.get("save_to"))
+                                        a.get("save_to"), a.get("rescale_from_pace"), a.get("rescale_to_pace"),
+                                        bool(a.get("rescale_include_other", False)))
     handlers["lo_run_tss_to_pace"] = _h
