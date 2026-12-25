@@ -3,8 +3,8 @@
 Same model as the project's tp-ai-layer/tools/swim_gen.py --css (keep the two in step):
 intensity = % of CSS speed written as ``@70%`` / ``@65-70%``; lines without one count as
 kick 55% / drill 60% / warm-up & cool-down 65%. Rest (``間休N秒`` × (reps-1), ``休息1~2分鐘`` = 90 s)
-adds time, not load. TSS = Σ(intensity³ × seconds) / 3600 × 100. Duration is bucketed the
-house way (method/1): <48→50, 48–70→60, 70–75→70, 75–85→80, ≥85→90.
+adds time, not load. TSS = Σ(intensity³ × seconds) / 3600 × 100. Duration (SWIM-42,
+2026/12/25) = model minutes × 0.91, nearest 5, never 55 or 65 (FMT-39); TSS is not scaled.
 """
 
 from __future__ import annotations
@@ -18,6 +18,8 @@ _MULT = re.compile(r"(\d+)\s*(?:趟|組)")
 _DIST = re.compile(r"(左右各)?(\d+)\s*公尺")
 _PYRA = re.compile(r"((?:\d+-)+\d+)\s*公尺")
 _PCT = re.compile(r"@(\d+)(?:\s*[-~]\s*(\d+))?\s*[%％]")
+_SETREST = re.compile(r"休息(\d+)~(\d+)分鐘")
+DURATION_SCALE = 0.91
 _REST = re.compile(r"間休(\d+)(?:\s*[~～-]\s*(\d+))?秒")
 
 
@@ -38,15 +40,11 @@ def line_meters(line: str) -> int:
 
 
 def bucket(minutes: float) -> int:
-    if minutes < 48:
-        return 50
-    if minutes < 70:
-        return 60
-    if minutes < 75:
-        return 70
-    if minutes < 85:
-        return 80
-    return 90
+    m = minutes * DURATION_SCALE
+    v = int(m / 5.0 + 0.5) * 5
+    if v in (55, 65):
+        v += -5 if m < v else 5
+    return v
 
 
 def estimate_swim(description: str | None, css_sec: float) -> dict[str, Any] | None:
@@ -59,8 +57,9 @@ def estimate_swim(description: str | None, css_sec: float) -> dict[str, Any] | N
         s = ln.strip()
         if not s or s == "==" or s.startswith("- 下水前｜"):
             continue
-        if "休息1~2分鐘" in s:
-            rest_s += 90
+        sr = _SETREST.search(s)
+        if sr:
+            rest_s += (int(sr.group(1)) + int(sr.group(2))) * 30
             continue
         m = line_meters(s)
         if not m:

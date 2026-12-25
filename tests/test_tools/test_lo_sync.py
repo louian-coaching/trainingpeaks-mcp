@@ -448,7 +448,7 @@ def test_cadence_value_change_still_reported():
 
 
 def test_swim_estimate_matches_project_model():
-    """lo_swim 與專案 swim_gen.py --css 同口徑（黃之震 10/23 2300m、CSS 2:03 → 80 分／35.4）。"""
+    """lo_swim 與專案 swim_gen.py --css 同口徑（黃之震 10/23 2300m、CSS 2:03 → 70 分／35.4；時長 12/25 起 ×0.91）。"""
     from tp_mcp.tools.lo_swim import estimate_swim
 
     desc = ("- 下水前｜肩胸動態熱身：靠牆天使10下\n==\n- 暖身游200公尺\n- 腳蹼浮板打腿100公尺, 2組\n"
@@ -456,8 +456,16 @@ def test_swim_estimate_matches_project_model():
             "- 緩游200公尺\n－－\n說明")
     est = estimate_swim(desc, 123)
     assert est["meters"] == 2300
-    assert est["duration_minutes"] == 80
+    assert est["duration_minutes"] == 70
     assert abs(est["tss_planned"] - 35.4) < 0.2
+
+
+def test_swim_duration_scale_and_skips():
+    """SWIM-42（2026/12/25）：×0.91、取最近 5 分鐘、不出現 55／65。"""
+    from tp_mcp.tools.lo_swim import bucket
+
+    got = [bucket(m) for m in (47, 60, 62, 69.9, 72, 77, 80, 86, 97)]
+    assert got == [45, 50, 60, 60, 70, 70, 75, 80, 90]
 
 
 def test_swim_css_from_settings():
