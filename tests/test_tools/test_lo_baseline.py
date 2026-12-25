@@ -213,3 +213,22 @@ async def test_deload_floor_uses_the_peak_of_the_last_three_weeks_and_only_in_de
     assert ok["precheck"]["hints"] == [] and ok["precheck"]["recent_peak_tri"] == 240
     assert low["precheck"]["hints"] == ["減量週三項 170 是前三週教練改後高點 240 的 71%，低於 75%（PER-06d），差 10 TSS"]
     assert not any("減量週" in h for h in normal["precheck"]["hints"]) and normal["precheck"]["vs_recent_peak"] == 0.71
+
+
+def test_old_swims_are_restated_on_the_new_tss_scale():
+    """SWIM-107: planned swims before 2026-12-26 ×1.65; later swims and other sports untouched."""
+    ed = [{"kind": "changed", "date": "2026-12-20", "sport": "Swim", "title": "有氧耐力",
+           "changes": {"tss_planned": {"from": 30, "to": 40}}},
+          {"kind": "added", "date": "2026-12-26", "sport": "Swim", "title": "有氧耐力", "tss_planned": 50},
+          {"kind": "added", "date": "2026-12-20", "sport": "Run", "title": "有氧耐力", "tss_planned": 20}]
+    assert week_delta(ed, "2026-12-14", "2026-12-20")["tss"] == 36.5
+    assert week_delta(ed, "2026-12-21", "2026-12-27")["tss"] == 50.0
+
+
+async def test_baseline_week_total_restates_old_swims(env):
+    CAL.append(_w("2026-11-11", "Swim", "有氧耐力", 40))
+    try:
+        out = await lo_load_baseline("2026-11-16", weeks=1, today="2026-11-17")
+    finally:
+        CAL.pop()
+    assert out["weeks"][0]["coach_tri"] == 255 + 66.0

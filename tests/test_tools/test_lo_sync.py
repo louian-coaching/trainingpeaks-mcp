@@ -448,7 +448,7 @@ def test_cadence_value_change_still_reported():
 
 
 def test_swim_estimate_matches_project_model():
-    """lo_swim 與專案 swim_gen.py --css 同口徑（黃之震 10/23 2300m、CSS 2:03 → 70 分／35.4；時長 12/25 起 ×0.91）。"""
+    """lo_swim 與專案 swim_gen.py --css 同口徑（黃之震 10/23 2300m、CSS 2:03 → 70 分／58.4；12/25 起時長 ×0.91、TSS ×1.65）。"""
     from tp_mcp.tools.lo_swim import estimate_swim
 
     desc = ("- 下水前｜肩胸動態熱身：靠牆天使10下\n==\n- 暖身游200公尺\n- 腳蹼浮板打腿100公尺, 2組\n"
@@ -457,7 +457,7 @@ def test_swim_estimate_matches_project_model():
     est = estimate_swim(desc, 123)
     assert est["meters"] == 2300
     assert est["duration_minutes"] == 70
-    assert abs(est["tss_planned"] - 35.4) < 0.2
+    assert abs(est["tss_planned"] - 58.4) < 0.2
 
 
 def test_swim_duration_scale_and_skips():

@@ -77,6 +77,14 @@ def read_edits(athlete_keys: set[str]) -> list[dict[str, Any]]:
     return out
 
 
+def _swim_factor(sport: Any, day: Any) -> float:
+    """SWIM-107: planned swims dated before the cut-over carry the old, unscaled TSS. Restate
+    them on the new scale so a week-on-week comparison does not read the rescale as more load."""
+    from tp_mcp.tools.lo_swim import LOAD_SCALE, LOAD_SCALE_FROM
+
+    return LOAD_SCALE if sport == "Swim" and str(day or "")[:10] < LOAD_SCALE_FROM else 1.0
+
+
 def week_delta(edits: list[dict[str, Any]], start: str, end: str) -> dict[str, Any]:
     """What the coach's edits did to one week: tri TSS added on top of my plan, and the
     easy / rest sessions removed and aerobic sessions added."""
@@ -99,9 +107,10 @@ def week_delta(edits: list[dict[str, Any]], start: str, end: str) -> dict[str, A
             t = (e.get("changes") or {}).get("tss_planned") or {}
             a, b = t.get("from"), t.get("to")
             if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-                tss += b - a
+                tss += (b - a) * _swim_factor(sport, day)
         elif kind in ("added", "deleted") and isinstance(e.get("tss_planned"), (int, float)):
-            tss += e["tss_planned"] if kind == "added" else -e["tss_planned"]
+            t = e["tss_planned"] * _swim_factor(sport, day)
+            tss += t if kind == "added" else -t
     return {"tss": round(tss, 1), "edits": n, "removed_easy_rest": removed_easy_rest,
             "added_aerobic": added_aerobic}
 
@@ -230,6 +239,11 @@ async def lo_load_baseline(week_start: str, weeks: int = 4, today: str | None = 
         summ = summarize_workouts(raw, today=today)
         rows = summ.get("workouts") or []
         coach = float((summ.get("totals") or {}).get("tss_planned_tri") or 0.0)
+        for r in rows:                                        # SWIM-107: old swims → new TSS scale
+            f = _swim_factor(r.get("sport"), r.get("date"))
+            if f != 1.0 and isinstance(r.get("tss_planned"), (int, float)):
+                coach += r["tss_planned"] * (f - 1)
+                r["tss_planned"] = round(r["tss_planned"] * f, 1)
         d = week_delta(edits, start, end)
         mine = round(coach - d["tss"], 1)
         swim_m, by_id = swim_metres(raw)                      # FORK 2026-12-05
@@ -314,6 +328,7 @@ async def lo_load_baseline(week_start: str, weeks: int = 4, today: str | None = 
                    "（刪掉的游泳課帳本沒記公尺，不扣）。一般週三項低於上週教練改後的 97% 才提示；week_type 給 deload／"
                    "taper／race_week／post_race／off_season／data_gap 時不發「低於」類提示。"
                    "減量週（deload）另比前三週教練改後的最高一週：低於 75% 提示（PER-06d）。"
+                   "2026-12-26 以前的游泳預排 TSS 已乘 1.65 換成新口徑再比（SWIM-107）。"
                    "數字只供送審，量級與週型由教練決定。")
     return out
 

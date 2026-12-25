@@ -3,8 +3,9 @@
 Same model as the project's tp-ai-layer/tools/swim_gen.py --css (keep the two in step):
 intensity = % of CSS speed written as ``@70%`` / ``@65-70%``; lines without one count as
 kick 55% / drill 60% / warm-up & cool-down 65%. Rest (``間休N秒`` × (reps-1), ``休息1~2分鐘`` = 90 s)
-adds time, not load. TSS = Σ(intensity³ × seconds) / 3600 × 100. Duration (SWIM-42,
-2026/12/25) = model minutes × 0.91, nearest 5, never 55 or 65 (FMT-39); TSS is not scaled.
+adds time, not load. TSS = Σ(intensity³ × seconds) / 3600 × 100 × 1.65 (SWIM-107, 2026/12/25:
+%CSS is effort, swimmers move faster than that; median actual/model of 82 swims). Duration (SWIM-42,
+2026/12/25) = model minutes × 0.91, nearest 5, never 55 or 65 (FMT-39).
 """
 
 from __future__ import annotations
@@ -20,6 +21,8 @@ _PYRA = re.compile(r"((?:\d+-)+\d+)\s*公尺")
 _PCT = re.compile(r"@(\d+)(?:\s*[-~]\s*(\d+))?\s*[%％]")
 _SETREST = re.compile(r"休息(\d+)~(\d+)分鐘")
 DURATION_SCALE = 0.91
+LOAD_SCALE = 1.65          # SWIM-107
+LOAD_SCALE_FROM = "2026-12-26"   # planned swims dated before this still carry the unscaled TSS
 _REST = re.compile(r"間休(\d+)(?:\s*[~～-]\s*(\d+))?秒")
 
 
@@ -89,4 +92,4 @@ def estimate_swim(description: str | None, css_sec: float) -> dict[str, Any] | N
         return None
     total_min = (swim_s + rest_s) / 60.0
     return {"water_min": round(total_min, 1), "duration_minutes": bucket(total_min),
-            "tss_planned": round(load / 3600.0 * 100, 1), "meters": metres}
+            "tss_planned": round(load / 3600.0 * 100 * LOAD_SCALE, 1), "meters": metres}
